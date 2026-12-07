@@ -13,6 +13,7 @@ path = "src/main.rs"
 kanso-core.workspace = true
 kanso-win32.workspace = true
 kanso-taskbar.workspace = true
+kanso-notch.workspace = true
 kanso-ui.workspace = true
 
 [lints]

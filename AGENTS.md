@@ -27,8 +27,9 @@ apps/kanso-daemon (lightweight resident overlay daemon, ~23–37 MB RAM)
 apps/kanso-bench  (CPU, RAM, storage & latency benchmark + budget CLI)
   ├── crates/kanso-ui      (D3D11 + Direct2D + DirectWrite + DirectComposition + Taffy)
   ├── crates/kanso-taskbar (domain model, layout/glass config, order & auto-hide state)
+  ├── crates/kanso-notch   (Dynamic Notch domain model, MinimalIndicator & top-bezel trigger)
   ├── crates/kanso-indexer (SoA file index, AVX2 SIMD filtering, memmap2 + blake3 cache)
-  ├── crates/kanso-win32   (pure in-memory Win32 shell, icons, GDI capture, MFT/USN, hotkeys)
+  ├── crates/kanso-win32   (pure in-memory Win32 shell, icons, GDI capture, GSMTC media, MFT/USN, hotkeys)
   └── crates/kanso-core    (RgbaColor, ThemeAccent, CustomizerModule abstractions)
 ```
 
@@ -38,8 +39,9 @@ apps/kanso-bench  (CPU, RAM, storage & latency benchmark + budget CLI)
 | `apps/kanso-bench/` | CPU, RAM, storage & latency benchmark runner + budget tests (`bin: kanso-bench`) |
 | `crates/kanso-ui/` | Native D3D11 + Direct2D + DirectWrite + DirectComposition + `taffy` overlay UI engine |
 | `crates/kanso-core/` | Framework primitives (`RgbaColor`, `ThemeAccent`, `ApplyReport`, `CustomizerModule`) |
-| `crates/kanso-win32/` | Win32 APIs: `shell.rs`, `windows.rs`, `backdrop.rs`, `actions.rs`, `telemetry.rs`, `hotkeys.rs`, `mft.rs`, `fs_crawl.rs`, `process_metrics.rs` |
+| `crates/kanso-win32/` | Win32 APIs: `shell.rs`, `windows.rs`, `backdrop.rs`, `actions.rs`, `telemetry.rs`, `hotkeys.rs`, `media.rs`, `mft.rs`, `fs_crawl.rs`, `process_metrics.rs` |
 | `crates/kanso-taskbar/` | Pure domain logic (`BarLayout`, `BarTheme`, `GlassStyle`, `AutoHideController`, `BackdropPacer`, order persistence) |
+| `crates/kanso-notch/` | Pure Dynamic Notch domain model (`NotchConfig`, `NotchStyle`, `NotchSurface`, `NotchController`, top-bezel trigger) |
 | `crates/kanso-indexer/` | Dual-mode Windows file indexer (`store.rs`, `query.rs`, `signature.rs`, `persistence.rs`, `pool.rs`, `engine.rs`) |
 | `legacy/` | Archived Rune + `wgpu` DX12 prototype (`legacy/lappy-taskbar/`, `legacy/run-studio.bat`, `legacy/restore-taskbar.bat`) |
 | `docs/` | `ARCHITECTURE.md`, `DESIGN_SYSTEM.md`, `TASKBAR_SPEC.md`, `ROADMAP.md` |
@@ -48,7 +50,7 @@ apps/kanso-bench  (CPU, RAM, storage & latency benchmark + budget CLI)
 | `.github/` | CI workflow (`workflows/ci.yml`), `copilot-instructions.md`, `PULL_REQUEST_TEMPLATE.md` |
 | `CONTRIBUTING.md` | Contributor & agent standards, DAG rules, test isolation & resource budgets |
 
-Never add circular dependencies or leak `unsafe`/Win32 FFI into pure-Rust modules (`crates/kanso-core`, `crates/kanso-taskbar`, `crates/kanso-ui/src/{anim,layout}.rs`, `apps/kanso-daemon/src/{interaction,bar_view,studio_view}.rs`). Enforced mechanically by `scripts/check-architecture-guard.ps1`.
+Never add circular dependencies or leak `unsafe`/Win32 FFI into pure-Rust modules (`crates/kanso-core`, `crates/kanso-taskbar`, `crates/kanso-notch`, `crates/kanso-ui/src/{anim,layout}.rs`, `apps/kanso-daemon/src/{interaction,bar_view,notch_view,studio_view}.rs`). Enforced mechanically by `scripts/check-architecture-guard.ps1`.
 
 ---
 

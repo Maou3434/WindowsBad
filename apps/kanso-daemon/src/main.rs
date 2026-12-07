@@ -6,6 +6,7 @@
 
 mod bar_view;
 mod interaction;
+mod notch_view;
 mod studio_view;
 
 use std::collections::HashSet;
@@ -13,7 +14,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use interaction::{StudioInteractionState, TaskbarCommand, TaskbarInteractionState};
+use interaction::{
+    NotchCommand, NotchInteractionState, StudioInteractionState, TaskbarCommand,
+    TaskbarInteractionState,
+};
+use kanso_notch::{
+    MediaTrackInfo, NotchConfig, NotchController, NotchMode, NotchSurface,
+    cursor_in_expanded_notch, cursor_in_notch_trigger_zone,
+};
 use kanso_taskbar::{
     AutoHideController, AutoHideTransition, BackdropPacer, BarLayout, BarPosition, BarTheme,
     EntryAction, GlassStyle, ReplacementTaskbarConfig, TaskbarEntry, apply_custom_order,
@@ -27,11 +35,12 @@ use kanso_ui::window::{
     AppWindow, AppWindowEvent, MenuItem, OverlayEvent, OverlayWindow, SingleInstanceGuard,
 };
 use kanso_win32::{
-    DesktopStripCapturer, ICON_EXPORT_SIZE, MonitorGeometry, SystemMetricsSnapshot,
-    SystemTelemetrySampler, actions, discover_pinned_shortcuts, enumerate_taskbar_windows_excluding,
-    extract_file_icon_rgba, extract_window_icon_rgba, hotkeys, init_com_apartment, shell,
+    DesktopStripCapturer, ICON_EXPORT_SIZE, MediaCommand, MediaSessionPoller, MediaSnapshot,
+    MonitorGeometry, SystemMetricsSnapshot, SystemTelemetrySampler, actions,
+    discover_pinned_shortcuts, enumerate_taskbar_windows_excluding, extract_file_icon_rgba,
+    extract_window_icon_rgba, hotkeys, init_com_apartment, shell,
 };
-use studio_view::build_studio_tree;
+use studio_view::{StudioTab, build_studio_tree};
 
 // Minimal tray escape menu command IDs (full settings live in Kanso Studio)
 const CMD_TRAY_OPEN_STUDIO: u32 = 1001;
@@ -77,13 +86,19 @@ impl StudioHost {
         })
     }
 
-    fn render_if_dirty(&mut self, cfg: &ReplacementTaskbarConfig, monitor_info: &str) {
+    fn render_if_dirty(
+        &mut self,
+        cfg: &ReplacementTaskbarConfig,
+        notch: &NotchConfig,
+        monitor_info: &str,
+    ) {
         if !self.dirty {
             return;
         }
         let tree = build_studio_tree(
             self.state.active_tab,
             cfg,
+            notch,
             self.state.hovered_id.as_deref(),
             &self.state.status_line,
             monitor_info,
@@ -103,6 +118,302 @@ impl StudioHost {
     }
 }
 
+/// Top-center morphing **Kanso Notch** overlay host (NotchPixel + MacBook Island).
+struct NotchHost {
+    window: OverlayWindow,
+    renderer: D2dOverlayRenderer,
+    controller: NotchController,
+    input: NotchInteractionState,
+    spring_w: Spring,
+    spring_h: Spring,
+    spring_r: Spring,
+    spring_expand: Spring,
+    eq_phase: f32,
+    canvas_w_pt: f32,
+    canvas_h_pt: f32,
+    last_bounds: (i32, i32, i32, i32, i32),
+    last_layout: LayoutResult,
+    dirty: bool,
+}
+
+impl NotchHost {
+    fn compute_bounds_px(
+        cfg: &NotchConfig,
+        monitor: MonitorGeometry,
+    ) -> (i32, i32, i32, i32, f32, f32) {
+        let (cw, ch) = cfg.canvas_size_pt();
+        let w_px = ((cw * monitor.scale).round() as i32).max(64);
+        let h_px = ((ch * monitor.scale).round() as i32).max(32);
+        let x_px = monitor.left_px + ((monitor.width_px - w_px) / 2);
+        let y_px = monitor.top_px;
+        (x_px, y_px, w_px, h_px, cw, ch)
+    }
+
+    fn new(
+        cfg: &NotchConfig,
+        bar_cfg: &ReplacementTaskbarConfig,
+        monitor: MonitorGeometry,
+    ) -> Option<Self> {
+        let (x, y, w, h, cw, ch) = Self::compute_bounds_px(cfg, monitor);
+        let window = OverlayWindow::new_secondary(
+            "Kanso Notch",
+            x,
+            y,
+            w,
+            h,
+            monitor.scale,
+            bar_cfg.hide_in_screenshots,
+        )
+        .ok()?;
+        let renderer =
+            D2dOverlayRenderer::new(window.hwnd(), w as u32, h as u32, monitor.scale).ok()?;
+        let init_mode = if !cfg.enabled || bar_cfg.position == BarPosition::Top {
+            NotchMode::Hidden
+        } else if cfg.auto_hide {
+            NotchMode::MinimalIndicator
+        } else {
+            NotchMode::CompactIdle
+        };
+        let init_dims = cfg.dimensions_for(init_mode);
+        let scale_i = (monitor.scale * 100.0).round() as i32;
+        let mut host = Self {
+            window,
+            renderer,
+            controller: NotchController::new(),
+            input: NotchInteractionState::default(),
+            spring_w: Spring::snappy(init_dims.width_pt),
+            spring_h: Spring::snappy(init_dims.height_pt),
+            spring_r: Spring::snappy(init_dims.radius_pt),
+            spring_expand: Spring::snappy(0.0),
+            eq_phase: 0.0,
+            canvas_w_pt: cw,
+            canvas_h_pt: ch,
+            last_bounds: (x, y, w, h, scale_i),
+            last_layout: LayoutResult::default(),
+            dirty: true,
+        };
+        if init_mode == NotchMode::Hidden {
+            host.window.set_visible(false);
+        }
+        if cfg.auto_hide || init_mode == NotchMode::Hidden {
+            host.window.set_interactive_regions(Vec::new(), &[], false);
+        }
+        host.capture_backdrop_if_glass(cfg, bar_cfg, monitor);
+        Some(host)
+    }
+
+    /// Captures a clean top-center backdrop strip for Liquid Glass mode while enforcing
+    /// Invariant #3 (never captures the notch into its own backdrop when screenshot visibility is on).
+    fn capture_backdrop_if_glass(
+        &mut self,
+        cfg: &NotchConfig,
+        bar_cfg: &ReplacementTaskbarConfig,
+        monitor: MonitorGeometry,
+    ) {
+        if !cfg.enabled
+            || cfg.surface != NotchSurface::LiquidGlass
+            || bar_cfg.position == BarPosition::Top
+        {
+            return;
+        }
+        let need_hide = !bar_cfg.hide_in_screenshots;
+        if need_hide {
+            self.window.set_visible(false);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (x, y, w, h, _, _) = Self::compute_bounds_px(cfg, monitor);
+        let dst_w = (w as u32 / 2).clamp(160, 512);
+        let dst_h = (h as u32 / 2).clamp(64, 192);
+        let mut cap = DesktopStripCapturer::new();
+        let mut scratch = Vec::new();
+        if cap.capture_bgra_into(x, y, w, h, dst_w, dst_h, &mut scratch) {
+            self.renderer.upload_backdrop_bgra(dst_w, dst_h, &scratch);
+            self.dirty = true;
+        }
+        if need_hide && self.controller.mode() != NotchMode::Hidden {
+            self.window.set_visible(true);
+        }
+    }
+
+    fn reposition(
+        &mut self,
+        cfg: &NotchConfig,
+        bar_cfg: &ReplacementTaskbarConfig,
+        monitor: MonitorGeometry,
+    ) {
+        let (x, y, w, h, cw, ch) = Self::compute_bounds_px(cfg, monitor);
+        let scale_i = (monitor.scale * 100.0).round() as i32;
+        let next = (x, y, w, h, scale_i);
+        if next == self.last_bounds {
+            return;
+        }
+        let (_, _, pw, ph, pscale) = self.last_bounds;
+        let size_or_scale_changed = (w, h, scale_i) != (pw, ph, pscale);
+        self.last_bounds = next;
+        self.canvas_w_pt = cw;
+        self.canvas_h_pt = ch;
+        self.window.set_bounds(x, y, w, h, monitor.scale);
+        if size_or_scale_changed {
+            let _ = self.renderer.resize(w as u32, h as u32, monitor.scale);
+        }
+        self.capture_backdrop_if_glass(cfg, bar_cfg, monitor);
+        self.dirty = true;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_and_render(
+        &mut self,
+        cfg: &NotchConfig,
+        bar_cfg: &ReplacementTaskbarConfig,
+        media: &MediaTrackInfo,
+        telemetry: &SystemMetricsSnapshot,
+        fullscreen_active: bool,
+        notch_glass_visible: &AtomicBool,
+        dt_sec: f32,
+        now_ms: u64,
+    ) -> bool {
+        let top_edge_occupied = bar_cfg.position == BarPosition::Top;
+        let prev_mode = self.controller.mode();
+        let effective_hover = if cfg.auto_hide {
+            let cursor = shell::cursor_position_px();
+            let mon = shell::primary_monitor_geometry();
+            if prev_mode == NotchMode::Expanded {
+                self.input.hovered_surface
+                    || cursor_in_expanded_notch(
+                        cursor,
+                        mon.left_px,
+                        mon.top_px,
+                        mon.width_px,
+                        mon.scale,
+                        cfg,
+                    )
+            } else {
+                cursor_in_notch_trigger_zone(
+                    cursor,
+                    mon.left_px,
+                    mon.top_px,
+                    mon.width_px,
+                    mon.scale,
+                    cfg.width_scale,
+                )
+            }
+        } else {
+            self.input.hovered_surface
+        };
+
+        let mode_changed = self.controller.step(
+            cfg,
+            effective_hover,
+            media.is_active(),
+            fullscreen_active,
+            top_edge_occupied,
+            now_ms,
+        );
+        let mode = self.controller.mode();
+        let glass_now_visible = cfg.enabled
+            && cfg.surface == NotchSurface::LiquidGlass
+            && mode != NotchMode::Hidden
+            && mode != NotchMode::MinimalIndicator;
+        let was_glass_visible = notch_glass_visible.swap(glass_now_visible, Ordering::AcqRel);
+        if glass_now_visible && !was_glass_visible {
+            // Invariant #3: pre-capture a clean top-center desktop strip before revealing Liquid Glass.
+            self.capture_backdrop_if_glass(cfg, bar_cfg, shell::primary_monitor_geometry());
+        }
+
+        let target = cfg.dimensions_for(mode);
+        self.spring_w.set_target(target.width_pt);
+        self.spring_h.set_target(target.height_pt);
+        self.spring_r.set_target(target.radius_pt);
+        self.spring_expand
+            .set_target(if mode == NotchMode::Expanded { 1.0 } else { 0.0 });
+
+        let anim_w = self.spring_w.step(dt_sec);
+        let anim_h = self.spring_h.step(dt_sec);
+        let anim_r = self.spring_r.step(dt_sec);
+        let anim_e = self.spring_expand.step(dt_sec);
+        let animating = anim_w || anim_h || anim_r || anim_e;
+
+        let visible = mode != NotchMode::Hidden || self.spring_h.value >= 1.5;
+        if visible
+            && mode != NotchMode::MinimalIndicator
+            && cfg.show_media
+            && media.is_playing
+        {
+            self.eq_phase = (self.eq_phase + dt_sec * 6.5) % std::f32::consts::TAU;
+            self.dirty = true;
+        }
+        if mode_changed || animating {
+            self.dirty = true;
+        }
+
+        if self.dirty {
+            if !visible {
+                self.window.set_interactive_regions(Vec::new(), &[], false);
+                self.window.set_visible(false);
+                self.dirty = false;
+                return false;
+            }
+            self.window.set_visible(true);
+            let tree = notch_view::build_notch_tree(
+                cfg,
+                bar_cfg,
+                media,
+                telemetry,
+                self.input.hovered_id.as_deref(),
+                self.spring_w.value,
+                self.spring_h.value,
+                self.spring_r.value,
+                self.spring_expand.value,
+                self.eq_phase,
+                self.canvas_w_pt,
+                self.canvas_h_pt,
+            );
+            self.last_layout = compute_layout_with_measure(
+                &tree,
+                self.canvas_w_pt,
+                self.canvas_h_pt,
+                |s, st| self.renderer.measure_text(s, st),
+            );
+
+            // In MinimalIndicator mode (or while collapsing), stay 100% click-through via
+            // WS_EX_TRANSPARENT so Chrome tabs and window titlebars are never blocked.
+            let allow_input = mode != NotchMode::Hidden
+                && mode != NotchMode::MinimalIndicator
+                && (!cfg.auto_hide || self.spring_expand.value >= 0.35);
+
+            if allow_input {
+                const PAD: f32 = 10.0;
+                let region_rects: Vec<kanso_ui::Rect> = self
+                    .last_layout
+                    .interactive_rects
+                    .iter()
+                    .map(|r| {
+                        let x1 = (r.x - PAD).max(0.0);
+                        let y1 = (r.y - PAD).max(0.0);
+                        let x2 = (r.x + r.w + PAD).min(self.canvas_w_pt);
+                        let y2 = (r.y + r.h + PAD).min(self.canvas_h_pt);
+                        kanso_ui::Rect::new(x1, y1, (x2 - x1).max(0.0), (y2 - y1).max(0.0))
+                    })
+                    .collect();
+                self.window.set_interactive_regions(
+                    self.last_layout.interactive_rects.clone(),
+                    &region_rects,
+                    true,
+                );
+            } else {
+                self.window.set_interactive_regions(Vec::new(), &[], false);
+            }
+
+            let _ = self
+                .renderer
+                .render(&self.last_layout.commands, self.canvas_w_pt, self.canvas_h_pt);
+            self.dirty = false;
+        }
+
+        animating
+    }
+}
+
 struct BackdropFrame {
     generation: u64,
     width: u32,
@@ -114,7 +425,20 @@ enum WorkerMsg {
     EntriesUpdated(Vec<TaskbarEntry>),
     IconReady { key: String, rgba: Vec<u8> },
     TelemetryUpdated(SystemMetricsSnapshot),
+    MediaUpdated(MediaTrackInfo),
+    FullscreenChanged(bool),
+    ToggleNotch,
     AutoHideChanged(bool),
+}
+
+fn snapshot_to_track_info(snap: MediaSnapshot) -> MediaTrackInfo {
+    MediaTrackInfo {
+        title: snap.title,
+        artist: snap.artist,
+        app_name: snap.app_name,
+        is_playing: snap.is_playing,
+        has_session: snap.has_session,
+    }
 }
 
 fn execute_resolved_action(action: EntryAction) {
@@ -275,6 +599,7 @@ fn entry_signature(entries: &[TaskbarEntry]) -> Vec<(String, String, bool, bool,
 
 fn spawn_desktop_poller(
     hwnd_raw: isize,
+    excluded_hwnds: Vec<isize>,
     tx: mpsc::Sender<WorkerMsg>,
     shared_config: Arc<Mutex<ReplacementTaskbarConfig>>,
     shared_order: Arc<Mutex<Vec<String>>>,
@@ -289,6 +614,7 @@ fn spawn_desktop_poller(
             let mut pinned = discover_pinned_shortcuts();
             let mut extracted_icons: HashSet<String> = HashSet::new();
             let mut last_sig = Vec::new();
+            let mut last_fullscreen = false;
             let mut tick: u32 = 0;
 
             while running.load(Ordering::Acquire) {
@@ -301,7 +627,7 @@ fn spawn_desktop_poller(
                     pinned = discover_pinned_shortcuts();
                 }
 
-                let windows = enumerate_taskbar_windows_excluding(&[hwnd_raw]);
+                let windows = enumerate_taskbar_windows_excluding(&excluded_hwnds);
                 let mut entries = merge_taskbar_entries(&pinned, &windows, cfg.show_pinned_apps);
                 if let Ok(order) = shared_order.lock() {
                     apply_custom_order(&mut entries, &order);
@@ -345,6 +671,15 @@ fn spawn_desktop_poller(
                     woke = true;
                 }
 
+                if tick.is_multiple_of(2) {
+                    let fs = shell::is_fullscreen_app_active();
+                    if fs != last_fullscreen {
+                        last_fullscreen = fs;
+                        let _ = tx.send(WorkerMsg::FullscreenChanged(fs));
+                        woke = true;
+                    }
+                }
+
                 if woke {
                     OverlayWindow::post_wake(hwnd_raw);
                 }
@@ -355,12 +690,67 @@ fn spawn_desktop_poller(
         });
 }
 
+/// Dedicated WinRT GSMTC media worker thread so cross-process COM IPC never stalls
+/// `kanso-desktop-poller` and transport commands reuse one persistent worker instead of
+/// spawning a new OS thread per click.
+fn spawn_media_worker(
+    hwnd_raw: isize,
+    tx: mpsc::Sender<WorkerMsg>,
+    cmd_rx: mpsc::Receiver<MediaCommand>,
+    media_enabled: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("kanso-media-worker".to_owned())
+        .spawn(move || {
+            init_com_apartment();
+            let mut poller = MediaSessionPoller::new();
+            let mut last_media = MediaTrackInfo::default();
+
+            while running.load(Ordering::Acquire) {
+                let active = media_enabled.load(Ordering::Acquire);
+                match cmd_rx.recv_timeout(Duration::from_millis(if active { 500 } else { 750 })) {
+                    Ok(cmd) => {
+                        poller.execute_command(cmd);
+                        while let Ok(extra) = cmd_rx.try_recv() {
+                            poller.execute_command(extra);
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                if !running.load(Ordering::Acquire) {
+                    break;
+                }
+                if !media_enabled.load(Ordering::Acquire) {
+                    if last_media.has_session {
+                        last_media = MediaTrackInfo::default();
+                        let _ = tx.send(WorkerMsg::MediaUpdated(last_media.clone()));
+                        OverlayWindow::post_wake(hwnd_raw);
+                    }
+                    continue;
+                }
+                let next = snapshot_to_track_info(poller.poll());
+                if next != last_media {
+                    last_media = next.clone();
+                    let _ = tx.send(WorkerMsg::MediaUpdated(next));
+                    OverlayWindow::post_wake(hwnd_raw);
+                }
+            }
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_backdrop_capturer(
     hwnd_raw: isize,
     shared_config: Arc<Mutex<ReplacementTaskbarConfig>>,
+    shared_notch_config: Arc<Mutex<NotchConfig>>,
     auto_hide_revealed: Arc<AtomicBool>,
+    notch_glass_visible: Arc<AtomicBool>,
     shared_backdrop: Arc<Mutex<BackdropFrame>>,
     backdrop_gen: Arc<AtomicU64>,
+    shared_notch_backdrop: Arc<Mutex<BackdropFrame>>,
+    notch_backdrop_gen: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
 ) {
     let _ = std::thread::Builder::new()
@@ -368,34 +758,81 @@ fn spawn_backdrop_capturer(
         .spawn(move || {
             let mut capturer = DesktopStripCapturer::new();
             let mut last_bgra: Vec<u8> = Vec::new();
+            let mut last_notch_bgra: Vec<u8> = Vec::new();
             let started = Instant::now();
             let mut pacer = BackdropPacer::new(0);
 
             while running.load(Ordering::Acquire) {
                 let cfg = shared_config.lock().map(|g| g.clone()).unwrap_or_default();
 
-                // Invariant #3: pause continuous capture whenever bar is visible in screenshots
-                // or collapsed in auto-hide mode to prevent feedback loops and idle GPU burn.
+                // Invariant #3: pause continuous capture whenever overlays are visible in screenshots
+                // to prevent feedback loops.
                 if !cfg.hide_in_screenshots {
                     std::thread::sleep(Duration::from_millis(100));
                     continue;
                 }
-                if cfg.auto_hide && !auto_hide_revealed.load(Ordering::Acquire) {
+
+                let capture_bar = !cfg.auto_hide || auto_hide_revealed.load(Ordering::Acquire);
+                let capture_notch = notch_glass_visible.load(Ordering::Acquire);
+
+                if !capture_bar && !capture_notch {
                     last_bgra.clear();
+                    last_notch_bgra.clear();
                     std::thread::sleep(Duration::from_millis(100));
                     continue;
                 }
 
                 let monitor = shell::primary_monitor_geometry();
                 let now_ms = started.elapsed().as_millis() as u64;
-                if capture_strip_into(
-                    &mut capturer,
-                    &cfg,
-                    monitor,
-                    &shared_backdrop,
-                    &mut last_bgra,
-                    &backdrop_gen,
-                ) {
+                let mut captured_any = false;
+
+                if capture_bar
+                    && capture_strip_into(
+                        &mut capturer,
+                        &cfg,
+                        monitor,
+                        &shared_backdrop,
+                        &mut last_bgra,
+                        &backdrop_gen,
+                    )
+                {
+                    captured_any = true;
+                } else if !capture_bar {
+                    last_bgra.clear();
+                }
+
+                if capture_notch {
+                    let notch_cfg = shared_notch_config
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+                    let (nx, ny, nw, nh, _, _) = NotchHost::compute_bounds_px(&notch_cfg, monitor);
+                    let dst_w = (nw as u32 / 2).clamp(160, 512);
+                    let dst_h = (nh as u32 / 2).clamp(64, 192);
+                    if capturer.capture_bgra_into(
+                        nx,
+                        ny,
+                        nw,
+                        nh,
+                        dst_w,
+                        dst_h,
+                        &mut last_notch_bgra,
+                    ) {
+                        let next_gen = notch_backdrop_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                        if let Ok(mut guard) = shared_notch_backdrop.lock() {
+                            guard.generation = next_gen;
+                            guard.width = dst_w;
+                            guard.height = dst_h;
+                            guard.bgra.clear();
+                            guard.bgra.extend_from_slice(&last_notch_bgra);
+                        }
+                        captured_any = true;
+                    }
+                } else {
+                    last_notch_bgra.clear();
+                }
+
+                if captured_any {
                     pacer.record_activity(now_ms, shell::foreground_window_id());
                     OverlayWindow::post_wake(hwnd_raw);
                 }
@@ -416,10 +853,12 @@ fn spawn_backdrop_capturer(
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_auto_hide_monitor(
     hwnd_raw: isize,
     tx: mpsc::Sender<WorkerMsg>,
     shared_config: Arc<Mutex<ReplacementTaskbarConfig>>,
+    shared_notch_config: Arc<Mutex<NotchConfig>>,
     auto_hide_revealed: Arc<AtomicBool>,
     hold_open_count: Arc<AtomicUsize>,
     shared_backdrop: Arc<Mutex<BackdropFrame>>,
@@ -433,22 +872,50 @@ fn spawn_auto_hide_monitor(
             let mut ctrl = AutoHideController::new(auto_hide_revealed.load(Ordering::Acquire));
             let mut reveal_capturer = DesktopStripCapturer::new();
             let mut reveal_scratch = Vec::new();
+            let mut notch_in_trigger = false;
 
             while running.load(Ordering::Acquire) {
                 let cfg = shared_config.lock().map(|g| g.clone()).unwrap_or_default();
+                let notch_cfg = shared_notch_config
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                let notch_watch = notch_cfg.enabled
+                    && notch_cfg.auto_hide
+                    && notch_cfg.expand_on_hover
+                    && cfg.position != BarPosition::Top;
+
+                let cursor = shell::cursor_position_px();
+                let monitor = shell::primary_monitor_geometry();
+
+                if notch_watch {
+                    let hit = cursor_in_notch_trigger_zone(
+                        cursor,
+                        monitor.left_px,
+                        monitor.top_px,
+                        monitor.width_px,
+                        monitor.scale,
+                        notch_cfg.width_scale,
+                    );
+                    if hit || notch_in_trigger {
+                        notch_in_trigger = hit;
+                        OverlayWindow::post_wake(hwnd_raw);
+                    }
+                } else {
+                    notch_in_trigger = false;
+                }
+
                 if !cfg.auto_hide {
                     if !auto_hide_revealed.swap(true, Ordering::AcqRel) {
                         let _ = tx.send(WorkerMsg::AutoHideChanged(true));
                         OverlayWindow::post_wake(hwnd_raw);
                     }
-                    std::thread::sleep(Duration::from_millis(60));
+                    std::thread::sleep(Duration::from_millis(if notch_watch { 20 } else { 60 }));
                     continue;
                 }
 
                 let hold = hold_open_count.load(Ordering::Acquire) > 0
                     || shell::is_windows_shell_flyout_open();
-                let cursor = shell::cursor_position_px();
-                let monitor = shell::primary_monitor_geometry();
                 let now_ms = started.elapsed().as_millis() as u64;
 
                 match ctrl.step(
@@ -624,18 +1091,37 @@ fn main() {
     shell::install_emergency_restore_hooks();
 
     let mut cfg = parse_initial_config();
+    let mut notch_cfg = NotchConfig::default();
+    if std::env::args().any(|a| a == "--no-notch") {
+        notch_cfg.enabled = false;
+    }
     let open_studio_now = std::env::args().any(|a| a == "--settings");
     let monitor = shell::primary_monitor_geometry();
 
     let shared_config = Arc::new(Mutex::new(cfg.clone()));
+    let shared_notch_config = Arc::new(Mutex::new(notch_cfg.clone()));
     let shared_order = Arc::new(Mutex::new(load_custom_order()));
     let shared_entries = Arc::new(Mutex::new(Vec::<TaskbarEntry>::new()));
     let hotkeys_enabled = Arc::new(AtomicBool::new(cfg.enable_win_number_shortcuts));
+    let notch_hotkey_enabled = Arc::new(AtomicBool::new(
+        notch_cfg.enabled && notch_cfg.enable_win_a_shortcut && cfg.position != BarPosition::Top,
+    ));
+    let notch_media_enabled = Arc::new(AtomicBool::new(
+        notch_cfg.enabled && notch_cfg.show_media && cfg.position != BarPosition::Top,
+    ));
+    let notch_glass_visible = Arc::new(AtomicBool::new(false));
     let auto_hide_revealed = Arc::new(AtomicBool::new(!cfg.auto_hide));
     let hold_open_count = Arc::new(AtomicUsize::new(0));
     let running = Arc::new(AtomicBool::new(true));
     let backdrop_gen = Arc::new(AtomicU64::new(0));
     let shared_backdrop = Arc::new(Mutex::new(BackdropFrame {
+        generation: 0,
+        width: 0,
+        height: 0,
+        bgra: Vec::new(),
+    }));
+    let notch_backdrop_gen = Arc::new(AtomicU64::new(0));
+    let shared_notch_backdrop = Arc::new(Mutex::new(BackdropFrame {
         generation: 0,
         width: 0,
         height: 0,
@@ -713,28 +1199,54 @@ fn main() {
 
     let shell_sync = ShellSyncWorker::spawn(running.clone());
     let (tx, rx) = mpsc::channel::<WorkerMsg>();
+    let (media_cmd_tx, media_cmd_rx) = mpsc::channel::<MediaCommand>();
     let hwnd_raw = window.hwnd_raw();
+    let mut notch = NotchHost::new(&notch_cfg, &cfg, monitor);
+
+    let mut excluded_hwnds = vec![hwnd_raw];
+    if let Some(ref n) = notch {
+        excluded_hwnds.push(n.window.hwnd_raw());
+    }
+
+    let notch_tx = tx.clone();
+    hotkeys::set_notch_toggle_handler(notch_hotkey_enabled.clone(), move || {
+        let _ = notch_tx.send(WorkerMsg::ToggleNotch);
+        OverlayWindow::post_wake(hwnd_raw);
+    });
 
     spawn_desktop_poller(
         hwnd_raw,
+        excluded_hwnds,
         tx.clone(),
         shared_config.clone(),
         shared_order.clone(),
         shared_entries.clone(),
         running.clone(),
     );
+    spawn_media_worker(
+        hwnd_raw,
+        tx.clone(),
+        media_cmd_rx,
+        notch_media_enabled.clone(),
+        running.clone(),
+    );
     spawn_backdrop_capturer(
         hwnd_raw,
         shared_config.clone(),
+        shared_notch_config.clone(),
         auto_hide_revealed.clone(),
+        notch_glass_visible.clone(),
         shared_backdrop.clone(),
         backdrop_gen.clone(),
+        shared_notch_backdrop.clone(),
+        notch_backdrop_gen.clone(),
         running.clone(),
     );
     spawn_auto_hide_monitor(
         hwnd_raw,
         tx,
         shared_config.clone(),
+        shared_notch_config.clone(),
         auto_hide_revealed.clone(),
         hold_open_count.clone(),
         shared_backdrop.clone(),
@@ -744,15 +1256,20 @@ fn main() {
 
     let mut entries: Vec<TaskbarEntry> = Vec::new();
     let mut telemetry = SystemMetricsSnapshot::deterministic_default();
+    let mut media_info = MediaTrackInfo::default();
+    let mut fullscreen_active = false;
     let mut bar_input = TaskbarInteractionState::default();
     let mut bar_visible = !cfg.auto_hide;
     // Start at 0.0 so the taskbar smoothly springs out from the screen edge on startup & auto-hide.
     let mut reveal_spring = Spring::snappy(0.0);
     reveal_spring.set_target(if bar_visible { 1.0 } else { 0.0 });
-    let mut last_frame_time = Instant::now();
+    let loop_started = Instant::now();
+    let mut last_frame_time = loop_started;
     let mut uploaded_backdrop_gen = 0u64;
+    let mut uploaded_notch_backdrop_gen = 0u64;
     let mut dirty = true;
     let mut animating = reveal_spring.is_animating();
+    let mut notch_animating = false;
     let mut studio: Option<StudioHost> = if open_studio_now {
         StudioHost::open(&cfg, monitor)
     } else {
@@ -774,13 +1291,33 @@ fn main() {
     'main_loop: loop {
         // Block in the OS kernel at 0% idle CPU when settled; wake immediately on any input,
         // shell event, or worker `WM_KANSO_WAKE`. Use 6 ms pacing only while spring-animating.
+        // Invariant #7: check sibling Studio & Notch HWNDs before blocking in wait_for_events.
         let studio_needs_pump = studio
             .as_ref()
             .is_some_and(|s| s.dirty || s.window.has_events());
-        let events = if dirty || studio_needs_pump {
+        let notch_needs_pump = notch
+            .as_ref()
+            .is_some_and(|n| n.dirty || n.window.has_events());
+        let notch_needs_timer = notch.as_ref().is_some_and(|n| {
+            n.input.hovered_surface
+                || n.controller.mode() == NotchMode::Expanded
+                || (notch_cfg.enabled
+                    && notch_cfg.show_media
+                    && media_info.is_playing
+                    && n.controller.mode() != NotchMode::Hidden
+                    && n.controller.mode() != NotchMode::MinimalIndicator)
+        });
+        let events = if dirty || studio_needs_pump || notch_needs_pump {
             window.poll_events()
         } else {
-            window.wait_for_events(if animating { Some(6) } else { None })
+            let timeout = if animating || notch_animating {
+                Some(6)
+            } else if notch_needs_timer {
+                Some(33)
+            } else {
+                None
+            };
+            window.wait_for_events(timeout)
         };
 
         let now = Instant::now();
@@ -804,6 +1341,30 @@ fn main() {
                 WorkerMsg::TelemetryUpdated(snap) => {
                     telemetry = snap;
                     dirty = true;
+                    if let Some(ref mut n) = notch {
+                        n.dirty = true;
+                    }
+                }
+                WorkerMsg::MediaUpdated(next_media) => {
+                    media_info = next_media;
+                    if let Some(ref mut n) = notch {
+                        n.dirty = true;
+                    }
+                }
+                WorkerMsg::FullscreenChanged(fs) => {
+                    fullscreen_active = fs;
+                    if let Some(ref mut n) = notch {
+                        n.dirty = true;
+                    }
+                }
+                WorkerMsg::ToggleNotch => {
+                    if notch_cfg.enabled
+                        && cfg.position != BarPosition::Top
+                        && let Some(ref mut n) = notch
+                    {
+                        n.controller.toggle_pinned();
+                        n.dirty = true;
+                    }
                 }
                 WorkerMsg::AutoHideChanged(revealed) => {
                     if bar_visible != revealed {
@@ -827,6 +1388,17 @@ fn main() {
             renderer.upload_backdrop_bgra(bd.width, bd.height, &bd.bgra);
             uploaded_backdrop_gen = bd.generation;
             dirty = true;
+        }
+        if let Some(ref mut n) = notch
+            && let Ok(nbd) = shared_notch_backdrop.lock()
+            && nbd.generation != uploaded_notch_backdrop_gen
+            && nbd.width > 0
+            && nbd.height > 0
+        {
+            n.renderer
+                .upload_backdrop_bgra(nbd.width, nbd.height, &nbd.bgra);
+            uploaded_notch_backdrop_gen = nbd.generation;
+            n.dirty = true;
         }
 
         for ev in events {
@@ -861,6 +1433,9 @@ fn main() {
                     );
                     let m = shell::primary_monitor_geometry();
                     monitor_info = format!("{} × {} @ {:.0}%", m.width_px, m.height_px, m.scale * 100.0);
+                    if let Some(ref mut n) = notch {
+                        n.reposition(&notch_cfg, &cfg, m);
+                    }
                     if let Some(ref mut st) = studio {
                         st.dirty = true;
                     }
@@ -1029,6 +1604,67 @@ fn main() {
             }
         }
 
+        // Process Kanso Notch overlay events using pure-Rust NotchInteractionState.
+        let mut open_studio_from_notch = false;
+        if let Some(ref mut n) = notch {
+            let notch_events = n.window.take_events();
+            for nev in notch_events {
+                match nev {
+                    OverlayEvent::MouseMove { x_pt, y_pt } => {
+                        if n.input.handle_mouse_move(x_pt, y_pt, &n.last_layout) {
+                            n.dirty = true;
+                        }
+                    }
+                    OverlayEvent::MouseLeave => {
+                        if n.input.handle_mouse_leave() {
+                            n.dirty = true;
+                        }
+                    }
+                    OverlayEvent::CaptureLost => {
+                        let _ = n.input.handle_capture_lost();
+                    }
+                    OverlayEvent::LeftDown { x_pt, y_pt } => {
+                        n.input.handle_left_down(x_pt, y_pt, &n.last_layout);
+                    }
+                    OverlayEvent::LeftUp { x_pt, y_pt } => {
+                        if let Some(cmd) = n.input.handle_left_up(x_pt, y_pt, &n.last_layout) {
+                            match cmd {
+                                NotchCommand::MediaTogglePlayPause => {
+                                    let _ = media_cmd_tx.send(MediaCommand::TogglePlayPause);
+                                }
+                                NotchCommand::MediaNext => {
+                                    let _ = media_cmd_tx.send(MediaCommand::Next);
+                                }
+                                NotchCommand::MediaPrev => {
+                                    let _ = media_cmd_tx.send(MediaCommand::Prev);
+                                }
+                                NotchCommand::ToggleMute => actions::toggle_volume_mute(),
+                                NotchCommand::OpenStudioNotchTab => {
+                                    open_studio_from_notch = true;
+                                }
+                                NotchCommand::TogglePinned => {
+                                    n.controller.toggle_pinned();
+                                    n.dirty = true;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if open_studio_from_notch {
+            if let Some(ref mut st) = studio {
+                st.state.active_tab = StudioTab::Notch;
+                st.dirty = true;
+                st.window.focus();
+            } else if let Some(mut st) = StudioHost::open(&cfg, shell::primary_monitor_geometry()) {
+                st.state.active_tab = StudioTab::Notch;
+                st.dirty = true;
+                studio = Some(st);
+            }
+        }
+
         // Process dedicated Kanso Studio window events (and drop Studio to 0 MB when closed).
         let mut close_studio_now = false;
         let mut quit_from_studio = false;
@@ -1062,9 +1698,13 @@ fn main() {
                         let _ = st.state.handle_capture_lost();
                     }
                     AppWindowEvent::MouseMove { x_pt, y_pt } => {
-                        let (act_opt, st_dirty) =
-                            st.state
-                                .handle_mouse_move(x_pt, y_pt, &mut cfg, &st.last_layout);
+                        let (act_opt, st_dirty) = st.state.handle_mouse_move(
+                            x_pt,
+                            y_pt,
+                            &mut cfg,
+                            &mut notch_cfg,
+                            &st.last_layout,
+                        );
                         if st_dirty {
                             st.dirty = true;
                         }
@@ -1072,15 +1712,20 @@ fn main() {
                             apply_studio_side_effects(
                                 &act,
                                 &cfg,
+                                &notch_cfg,
                                 &window,
                                 &mut renderer,
+                                notch.as_mut(),
                                 &shell_sync,
                                 &shared_config,
+                                &shared_notch_config,
                                 &shared_order,
                                 &shared_backdrop,
                                 &backdrop_gen,
                                 &mut uploaded_backdrop_gen,
                                 &hotkeys_enabled,
+                                &notch_hotkey_enabled,
+                                &notch_media_enabled,
                                 &auto_hide_revealed,
                                 &mut bar_visible,
                                 &mut canvas_w_pt,
@@ -1094,9 +1739,13 @@ fn main() {
                         }
                     }
                     AppWindowEvent::LeftDown { x_pt, y_pt } => {
-                        let (act_opt, st_dirty) =
-                            st.state
-                                .handle_left_down(x_pt, y_pt, &mut cfg, &st.last_layout);
+                        let (act_opt, st_dirty) = st.state.handle_left_down(
+                            x_pt,
+                            y_pt,
+                            &mut cfg,
+                            &mut notch_cfg,
+                            &st.last_layout,
+                        );
                         if st_dirty {
                             st.dirty = true;
                         }
@@ -1104,15 +1753,20 @@ fn main() {
                             apply_studio_side_effects(
                                 &act,
                                 &cfg,
+                                &notch_cfg,
                                 &window,
                                 &mut renderer,
+                                notch.as_mut(),
                                 &shell_sync,
                                 &shared_config,
+                                &shared_notch_config,
                                 &shared_order,
                                 &shared_backdrop,
                                 &backdrop_gen,
                                 &mut uploaded_backdrop_gen,
                                 &hotkeys_enabled,
+                                &notch_hotkey_enabled,
+                                &notch_media_enabled,
                                 &auto_hide_revealed,
                                 &mut bar_visible,
                                 &mut canvas_w_pt,
@@ -1126,9 +1780,13 @@ fn main() {
                         }
                     }
                     AppWindowEvent::LeftUp { x_pt, y_pt } => {
-                        let (act_opt, st_dirty) =
-                            st.state
-                                .handle_left_up(x_pt, y_pt, &mut cfg, &st.last_layout);
+                        let (act_opt, st_dirty) = st.state.handle_left_up(
+                            x_pt,
+                            y_pt,
+                            &mut cfg,
+                            &mut notch_cfg,
+                            &st.last_layout,
+                        );
                         if st_dirty {
                             st.dirty = true;
                         }
@@ -1136,15 +1794,20 @@ fn main() {
                             apply_studio_side_effects(
                                 &act,
                                 &cfg,
+                                &notch_cfg,
                                 &window,
                                 &mut renderer,
+                                notch.as_mut(),
                                 &shell_sync,
                                 &shared_config,
+                                &shared_notch_config,
                                 &shared_order,
                                 &shared_backdrop,
                                 &backdrop_gen,
                                 &mut uploaded_backdrop_gen,
                                 &hotkeys_enabled,
+                                &notch_hotkey_enabled,
+                                &notch_media_enabled,
                                 &auto_hide_revealed,
                                 &mut bar_visible,
                                 &mut canvas_w_pt,
@@ -1160,7 +1823,7 @@ fn main() {
                 }
             }
             if !close_studio_now && !quit_from_studio {
-                st.render_if_dirty(&cfg, &monitor_info);
+                st.render_if_dirty(&cfg, &notch_cfg, &monitor_info);
             }
         }
         if quit_from_studio {
@@ -1169,6 +1832,22 @@ fn main() {
         if close_studio_now {
             studio = None;
         }
+
+        let now_ms = loop_started.elapsed().as_millis() as u64;
+        notch_animating = if let Some(ref mut n) = notch {
+            n.step_and_render(
+                &notch_cfg,
+                &cfg,
+                &media_info,
+                &telemetry,
+                fullscreen_active,
+                &notch_glass_visible,
+                dt_sec,
+                now_ms,
+            )
+        } else {
+            false
+        };
 
         reveal_spring.set_target(if bar_visible { 1.0 } else { 0.0 });
         animating = reveal_spring.step(dt_sec);
@@ -1352,15 +2031,20 @@ fn reposition_overlay_and_recapture(
 fn apply_studio_side_effects(
     act: &studio_view::StudioAction,
     cfg: &ReplacementTaskbarConfig,
+    notch_cfg: &NotchConfig,
     window: &OverlayWindow,
     renderer: &mut D2dOverlayRenderer,
+    mut notch: Option<&mut NotchHost>,
     shell_sync: &ShellSyncWorker,
     shared_config: &Arc<Mutex<ReplacementTaskbarConfig>>,
+    shared_notch_config: &Arc<Mutex<NotchConfig>>,
     shared_order: &Arc<Mutex<Vec<String>>>,
     shared_backdrop: &Arc<Mutex<BackdropFrame>>,
     backdrop_gen: &AtomicU64,
     uploaded_backdrop_gen: &mut u64,
     hotkeys_enabled: &Arc<AtomicBool>,
+    notch_hotkey_enabled: &Arc<AtomicBool>,
+    notch_media_enabled: &Arc<AtomicBool>,
     auto_hide_revealed: &Arc<AtomicBool>,
     bar_visible: &mut bool,
     canvas_w_pt: &mut f32,
@@ -1389,8 +2073,30 @@ fn apply_studio_side_effects(
         save_custom_order(&order);
         *bar_dirty = true;
     }
-    if act.tab_changed || act.config_changed || act.reset_order {
+    if act.tab_changed || act.config_changed || act.notch_changed || act.reset_order {
         studio.dirty = true;
+    }
+    if act.notch_changed || act.reposition {
+        let notch_active = notch_cfg.enabled && cfg.position != BarPosition::Top;
+        notch_hotkey_enabled.store(
+            notch_active && notch_cfg.enable_win_a_shortcut,
+            Ordering::Release,
+        );
+        notch_media_enabled.store(notch_active && notch_cfg.show_media, Ordering::Release);
+        if let Ok(mut guard) = shared_notch_config.lock() {
+            *guard = notch_cfg.clone();
+        }
+        if let Some(ref mut n) = notch {
+            let mon = shell::primary_monitor_geometry();
+            if !notch_active {
+                n.controller.collapse();
+            }
+            n.reposition(notch_cfg, cfg, mon);
+            if notch_active && notch_cfg.surface == NotchSurface::LiquidGlass {
+                n.capture_backdrop_if_glass(notch_cfg, cfg, mon);
+            }
+            n.dirty = true;
+        }
     }
     if !act.config_changed {
         return;
@@ -1404,6 +2110,9 @@ fn apply_studio_side_effects(
     }
     if act.screenshots_changed {
         window.set_exclude_from_capture(cfg.hide_in_screenshots);
+        if let Some(ref mut n) = notch {
+            n.window.set_exclude_from_capture(cfg.hide_in_screenshots);
+        }
     }
     if act.hotkeys_changed {
         hotkeys_enabled.store(cfg.enable_win_number_shortcuts, Ordering::Release);
@@ -1412,6 +2121,9 @@ fn apply_studio_side_effects(
         studio
             .window
             .set_dark_titlebar(cfg.theme != BarTheme::DaylightGlass);
+        if let Some(ref mut n) = notch {
+            n.dirty = true;
+        }
     }
     if act.sync_shell {
         shell_sync.request(cfg, false);

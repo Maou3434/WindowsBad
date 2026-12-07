@@ -33,23 +33,25 @@ apps/kanso-daemon (resident overlay daemon & Kanso Studio)
 apps/kanso-bench  (CPU, RAM, storage & latency benchmark suite)
   ├── crates/kanso-ui      (D3D11 + Direct2D + DirectWrite + DirectComposition + Taffy)
   ├── crates/kanso-taskbar (pure domain model, layout/glass config, auto-hide & order)
+  ├── crates/kanso-notch   (pure Dynamic Notch domain model, MinimalIndicator & hover controller)
   ├── crates/kanso-indexer (SoA file index, AVX2 filtering, memmap2 + blake3 snapshots)
-  ├── crates/kanso-win32   (pure in-memory Win32 shell, icons, GDI capture, MFT/USN, hotkeys)
+  ├── crates/kanso-win32   (pure in-memory Win32 shell, icons, GDI capture, GSMTC media, MFT/USN, hotkeys)
   └── crates/kanso-core    (RgbaColor, ThemeAccent, ApplyReport, CustomizerModule)
 ```
 
 | Crate / Path | Role & Allowed Internal Dependencies |
 | :--- | :--- |
 | `crates/kanso-core` | Core primitives (`RgbaColor`, `ThemeAccent`, `CustomizerModule`). **0 internal deps.** |
-| `crates/kanso-win32` | Pure in-memory Win32 APIs (`shell`, `windows`, `backdrop`, `actions`, `telemetry`, `hotkeys`, `mft`, `fs_crawl`, `process_metrics`). **0 internal deps.** |
+| `crates/kanso-win32` | Pure in-memory Win32 APIs (`shell`, `windows`, `backdrop`, `actions`, `telemetry`, `hotkeys`, `media`, `mft`, `fs_crawl`, `process_metrics`). **0 internal deps.** |
 | `crates/kanso-ui` | Native D3D11/D2D/DirectComposition UI engine & `taffy` layout. Allowed: `kanso-core`. |
 | `crates/kanso-taskbar` | Replacement taskbar domain model & state controllers. Allowed: `kanso-core`, `kanso-win32`. |
+| `crates/kanso-notch` | Pure Dynamic Notch domain model & morphing state machine. **0 internal deps.** |
 | `crates/kanso-indexer` | SoA file index, AVX2 pre-filtering & `memmap2` snapshot engine. Allowed: `kanso-win32`. |
-| `apps/kanso-daemon` | Resident taskbar overlay & on-demand Studio (`bin: kanso-daemon`). Allowed: all 5 library crates. |
+| `apps/kanso-daemon` | Resident taskbar & notch overlay + on-demand Studio (`bin: kanso-daemon`). Allowed: all 6 library crates. |
 | `apps/kanso-bench` | Standalone CPU/RAM/Storage/Latency benchmark & budget CLI (`bin: kanso-bench`). Allowed: all 5 library crates (never `kanso-daemon`). |
 | `legacy/` | Archived Rune + `wgpu` DX12 prototype (excluded from active workspace). |
 
-Never introduce circular dependencies or leak `unsafe`, `windows_sys`, or `windows::Win32` into pure-Rust modules (`kanso-core`, `kanso-taskbar`, `kanso-ui/src/{anim,layout}.rs`, `kanso-daemon/src/{interaction,bar_view,studio_view}.rs`).
+Never introduce circular dependencies or leak `unsafe`, `windows_sys`, or `windows::Win32` into pure-Rust modules (`kanso-core`, `kanso-taskbar`, `kanso-notch`, `kanso-ui/src/{anim,layout}.rs`, `kanso-daemon/src/{interaction,bar_view,notch_view,studio_view}.rs`).
 
 ---
 

@@ -78,6 +78,7 @@ name = "kanso-daemon"
 version = "0.3.0"
 dependencies = [
  "kanso-core",
+ "kanso-notch",
  "kanso-taskbar",
  "kanso-ui",
  "kanso-win32",
@@ -93,6 +94,10 @@ dependencies = [
  "memmap2",
  "rustc-hash",
 ]
+
+[[package]]
+name = "kanso-notch"
+version = "0.3.0"
 
 [[package]]
 name = "kanso-taskbar"
@@ -116,6 +121,7 @@ dependencies = [
 name = "kanso-win32"
 version = "0.3.0"
 dependencies = [
+ "windows",
  "windows-sys",
 ]
 

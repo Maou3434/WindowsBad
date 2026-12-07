@@ -16,6 +16,9 @@ pub struct WinNumberHotkey {
     pub new_instance: bool,
 }
 
+/// Virtual key code for `'A'` (`Win + A` toggles Kanso Notch and suppresses native Quick Settings).
+pub const VK_NOTCH_TOGGLE: u32 = 0x41;
+
 /// Maps Win32 virtual key codes `'1'..='9'` and `'0'` to zero-based taskbar indices `0..=9`.
 #[must_use]
 pub const fn map_vk_to_taskbar_slot(vk: u32) -> Option<usize> {
@@ -23,6 +26,22 @@ pub const fn map_vk_to_taskbar_slot(vk: u32) -> Option<usize> {
         0x31..=0x39 => Some((vk - 0x31) as usize),
         0x30 => Some(9),
         _ => None,
+    }
+}
+
+/// Registers an optional `Win + A` toggle handler for **Kanso Notch** on the shared
+/// `WH_KEYBOARD_LL` hook, suppressing Windows' native Quick Settings flyout while enabled.
+pub fn set_notch_toggle_handler<F>(enabled: Arc<AtomicBool>, on_toggle: F)
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::set_notch_toggle_handler(enabled, on_toggle);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (enabled, on_toggle);
     }
 }
 
@@ -65,16 +84,27 @@ mod win_imp {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, GetMessageW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, PostThreadMessageW,
-        SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_QUIT,
-        WM_SYSKEYDOWN,
+        SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT,
+        WM_SYSKEYDOWN, WM_SYSKEYUP,
     };
 
     static HOOK_ENABLED: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
     static HOTKEY_TX: Mutex<Option<Sender<WinNumberHotkey>>> = Mutex::new(None);
+    static NOTCH_ENABLED: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+    static NOTCH_TX: Mutex<Option<Sender<()>>> = Mutex::new(None);
+    static NOTCH_KEY_HELD: AtomicBool = AtomicBool::new(false);
     static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 
     fn is_enabled() -> bool {
         HOOK_ENABLED
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|flag| flag.load(Ordering::Relaxed)))
+            .unwrap_or(false)
+    }
+
+    fn is_notch_enabled() -> bool {
+        NOTCH_ENABLED
             .lock()
             .ok()
             .and_then(|guard| guard.as_ref().map(|flag| flag.load(Ordering::Relaxed)))
@@ -125,28 +155,45 @@ mod win_imp {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if code >= 0 && is_enabled() {
+        if code >= 0 {
             let msg = wparam as u32;
-            if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
-                // SAFETY: `lparam` points to a valid `KBDLLHOOKSTRUCT` when `code >= 0` in `WH_KEYBOARD_LL`.
-                let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-                if (kb.flags & LLKHF_INJECTED) == 0 {
-                    let win_held = key_down(VK_LWIN) || key_down(VK_RWIN);
-                    let ctrl_or_alt = key_down(VK_CONTROL) || key_down(VK_MENU);
-                    if win_held && !ctrl_or_alt {
-                        if let Some(slot_index) = map_vk_to_taskbar_slot(kb.vkCode) {
-                            let new_instance = key_down(VK_SHIFT);
-                            if let Ok(guard) = HOTKEY_TX.lock()
-                                && let Some(tx) = guard.as_ref()
-                            {
-                                let _ = tx.send(WinNumberHotkey {
-                                    slot_index,
-                                    new_instance,
-                                });
-                            }
-                            suppress_start_menu_on_win_release();
-                            return 1;
+            // SAFETY: `lparam` points to a valid `KBDLLHOOKSTRUCT` when `code >= 0` in `WH_KEYBOARD_LL`.
+            let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+            if (msg == WM_KEYUP || msg == WM_SYSKEYUP) && kb.vkCode == VK_NOTCH_TOGGLE {
+                NOTCH_KEY_HELD.store(false, Ordering::Release);
+            } else if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
+                && (kb.flags & LLKHF_INJECTED) == 0
+            {
+                let win_held = key_down(VK_LWIN) || key_down(VK_RWIN);
+                let ctrl_or_alt = key_down(VK_CONTROL) || key_down(VK_MENU);
+                if win_held && !ctrl_or_alt {
+                    if kb.vkCode == VK_NOTCH_TOGGLE
+                        && !key_down(VK_SHIFT)
+                        && is_notch_enabled()
+                    {
+                        if !NOTCH_KEY_HELD.swap(true, Ordering::AcqRel)
+                            && let Ok(guard) = NOTCH_TX.lock()
+                            && let Some(tx) = guard.as_ref()
+                        {
+                            let _ = tx.send(());
                         }
+                        suppress_start_menu_on_win_release();
+                        return 1;
+                    }
+                    if is_enabled()
+                        && let Some(slot_index) = map_vk_to_taskbar_slot(kb.vkCode)
+                    {
+                        let new_instance = key_down(VK_SHIFT);
+                        if let Ok(guard) = HOTKEY_TX.lock()
+                            && let Some(tx) = guard.as_ref()
+                        {
+                            let _ = tx.send(WinNumberHotkey {
+                                slot_index,
+                                new_instance,
+                            });
+                        }
+                        suppress_start_menu_on_win_release();
+                        return 1;
                     }
                 }
             }
@@ -154,6 +201,26 @@ mod win_imp {
 
         // SAFETY: Forwarding unhandled events to the next hook in the Windows hook chain.
         unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+    }
+
+    pub fn set_notch_toggle_handler<F>(enabled: Arc<AtomicBool>, on_toggle: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        if let Ok(mut guard) = NOTCH_ENABLED.lock() {
+            *guard = Some(enabled);
+        }
+        let (tx, rx) = mpsc::channel::<()>();
+        if let Ok(mut guard) = NOTCH_TX.lock() {
+            *guard = Some(tx);
+        }
+        let _ = std::thread::Builder::new()
+            .name("kanso-notch-hotkey-dispatch".to_owned())
+            .spawn(move || {
+                while rx.recv().is_ok() {
+                    on_toggle();
+                }
+            });
     }
 
     pub fn start_win_number_hook<F>(enabled: Arc<AtomicBool>, on_trigger: F)
@@ -219,6 +286,13 @@ mod win_imp {
         if let Ok(mut guard) = HOTKEY_TX.lock() {
             *guard = None;
         }
+        if let Ok(mut guard) = NOTCH_TX.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = NOTCH_ENABLED.lock() {
+            *guard = None;
+        }
+        NOTCH_KEY_HELD.store(false, Ordering::Release);
         let tid = HOOK_THREAD_ID.swap(0, Ordering::AcqRel);
         if tid != 0 {
             // SAFETY: Posting `WM_QUIT` to our own hook thread ID to exit `GetMessageW` and unhook cleanly.

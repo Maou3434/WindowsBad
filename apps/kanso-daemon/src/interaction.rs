@@ -3,6 +3,7 @@
 //! Kept free of Win32/GPU FFI so every button, taskbar icon, slider, drag threshold,
 //! and cancellation path can be verified exhaustively in headless `cargo test` runs.
 
+use kanso_notch::NotchConfig;
 use kanso_taskbar::{
     EntryAction, ReplacementTaskbarConfig, TaskbarEntry, reorder_entry, resolve_entry_activation,
 };
@@ -201,6 +202,76 @@ impl TaskbarInteractionState {
     }
 }
 
+/// Side-effect commands emitted by [`NotchInteractionState`] for `main.rs` to execute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotchCommand {
+    MediaTogglePlayPause,
+    MediaNext,
+    MediaPrev,
+    ToggleMute,
+    OpenStudioNotchTab,
+    TogglePinned,
+}
+
+/// Pure-Rust pointer interaction state for the top-center **Kanso Notch** overlay.
+///
+/// Tracks `pressed_id` across `LeftDown` -> `LeftUp` and resets on `CaptureLost` so pressing on
+/// one control and releasing on another never fires the wrong action.
+#[derive(Clone, Debug, Default)]
+pub struct NotchInteractionState {
+    pub hovered_surface: bool,
+    pub hovered_id: Option<String>,
+    pub pressed_id: Option<String>,
+}
+
+impl NotchInteractionState {
+    pub fn handle_mouse_move(&mut self, x_pt: f32, y_pt: f32, layout: &LayoutResult) -> bool {
+        self.hovered_surface = true;
+        let next_hover = layout.hit_test(x_pt, y_pt).map(|h| h.id.clone());
+        if next_hover != self.hovered_id {
+            self.hovered_id = next_hover;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn handle_mouse_leave(&mut self) -> bool {
+        self.hovered_surface = false;
+        self.hovered_id.take().is_some()
+    }
+
+    pub fn handle_left_down(&mut self, x_pt: f32, y_pt: f32, layout: &LayoutResult) {
+        self.pressed_id = layout.hit_test(x_pt, y_pt).map(|h| h.id.clone());
+    }
+
+    pub fn handle_left_up(
+        &mut self,
+        x_pt: f32,
+        y_pt: f32,
+        layout: &LayoutResult,
+    ) -> Option<NotchCommand> {
+        let pressed = self.pressed_id.take()?;
+        let hit = layout.hit_test(x_pt, y_pt)?;
+        if hit.id != pressed {
+            return None;
+        }
+        match hit.id.as_str() {
+            "notch-play-pause" => Some(NotchCommand::MediaTogglePlayPause),
+            "notch-next" => Some(NotchCommand::MediaNext),
+            "notch-prev" => Some(NotchCommand::MediaPrev),
+            "notch-mute" => Some(NotchCommand::ToggleMute),
+            "notch-studio" => Some(NotchCommand::OpenStudioNotchTab),
+            "notch-surface" => Some(NotchCommand::TogglePinned),
+            _ => None,
+        }
+    }
+
+    pub fn handle_capture_lost(&mut self) -> bool {
+        self.pressed_id.take().is_some()
+    }
+}
+
 /// Pure-Rust pointer interaction state for the on-demand **Kanso Studio** window.
 #[derive(Clone, Debug)]
 pub struct StudioInteractionState {
@@ -229,11 +300,13 @@ impl StudioInteractionState {
         x_pt: f32,
         y_pt: f32,
         cfg: &mut ReplacementTaskbarConfig,
+        notch: &mut NotchConfig,
         layout: &LayoutResult,
     ) -> (Option<StudioAction>, bool) {
         if let Some((ref slider_id, rect)) = self.dragging_slider.clone() {
             let frac = ((x_pt - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0);
-            let act = apply_studio_interaction(slider_id, Some(frac), cfg, &mut self.active_tab);
+            let act =
+                apply_studio_interaction(slider_id, Some(frac), cfg, notch, &mut self.active_tab);
             (Some(act), true)
         } else {
             let next_hover = layout.hit_test(x_pt, y_pt).map(|h| h.id.clone());
@@ -255,6 +328,7 @@ impl StudioInteractionState {
         x_pt: f32,
         y_pt: f32,
         cfg: &mut ReplacementTaskbarConfig,
+        notch: &mut NotchConfig,
         layout: &LayoutResult,
     ) -> (Option<StudioAction>, bool) {
         let hit = layout.hit_test(x_pt, y_pt).cloned();
@@ -263,7 +337,8 @@ impl StudioInteractionState {
                 self.pressed_id = None;
                 let frac = ((x_pt - hit.rect.x) / hit.rect.w.max(1.0)).clamp(0.0, 1.0);
                 self.dragging_slider = Some((hit.id.clone(), hit.rect));
-                let act = apply_studio_interaction(&hit.id, Some(frac), cfg, &mut self.active_tab);
+                let act =
+                    apply_studio_interaction(&hit.id, Some(frac), cfg, notch, &mut self.active_tab);
                 (Some(act), true)
             } else {
                 self.pressed_id = Some(hit.id);
@@ -280,6 +355,7 @@ impl StudioInteractionState {
         x_pt: f32,
         y_pt: f32,
         cfg: &mut ReplacementTaskbarConfig,
+        notch: &mut NotchConfig,
         layout: &LayoutResult,
     ) -> (Option<StudioAction>, bool) {
         if self.dragging_slider.take().is_some() {
@@ -290,7 +366,7 @@ impl StudioInteractionState {
             if let Some(hit) = layout.hit_test(x_pt, y_pt).cloned()
                 && pressed.as_deref() == Some(hit.id.as_str())
             {
-                let act = apply_studio_interaction(&hit.id, None, cfg, &mut self.active_tab);
+                let act = apply_studio_interaction(&hit.id, None, cfg, notch, &mut self.active_tab);
                 (Some(act), true)
             } else {
                 (None, false)
@@ -309,7 +385,9 @@ impl StudioInteractionState {
 mod tests {
     use super::*;
     use crate::bar_view::{build_taskbar_tree, compute_window_region_rects};
+    use crate::notch_view::build_notch_tree;
     use crate::studio_view::build_studio_tree;
+    use kanso_notch::{MediaTrackInfo, NotchMode};
     use kanso_taskbar::{BarLayout, BarPosition, BarTheme, GlassStyle, merge_taskbar_entries, sample_taskbar_entries};
     use kanso_ui::layout::compute_layout;
     use kanso_win32::{DesktopWindow, SystemMetricsSnapshot};
@@ -327,10 +405,15 @@ mod tests {
         }
     }
 
-    fn studio_layout(state: &StudioInteractionState, cfg: &ReplacementTaskbarConfig) -> LayoutResult {
+    fn studio_layout(
+        state: &StudioInteractionState,
+        cfg: &ReplacementTaskbarConfig,
+        notch: &NotchConfig,
+    ) -> LayoutResult {
         let tree = build_studio_tree(
             state.active_tab,
             cfg,
+            notch,
             state.hovered_id.as_deref(),
             &state.status_line,
             "2560 × 1440 @ 150%",
@@ -347,17 +430,19 @@ mod tests {
             StudioTab::Dimensions,
             StudioTab::ShellPrivacy,
             StudioTab::Shortcuts,
+            StudioTab::Notch,
             StudioTab::Modules,
             StudioTab::Diagnostics,
         ];
 
         for tab in all_tabs {
             let cfg_base = ReplacementTaskbarConfig::default();
+            let notch_base = NotchConfig::default();
             let mut state_probe = StudioInteractionState {
                 active_tab: tab,
                 ..StudioInteractionState::default()
             };
-            let layout = studio_layout(&state_probe, &cfg_base);
+            let layout = studio_layout(&state_probe, &cfg_base, &notch_base);
             assert!(
                 !layout.hit_regions.is_empty(),
                 "tab {tab:?} must expose hit regions"
@@ -379,15 +464,16 @@ mod tests {
 
                 // Every interactive control must react to MouseMove -> LeftDown -> LeftUp.
                 let mut cfg = ReplacementTaskbarConfig::default();
+                let mut notch = NotchConfig::default();
                 let mut st = StudioInteractionState {
                     active_tab: tab,
                     ..StudioInteractionState::default()
                 };
-                let _ = st.handle_mouse_move(cx, cy, &mut cfg, &layout);
+                let _ = st.handle_mouse_move(cx, cy, &mut cfg, &mut notch, &layout);
                 assert_eq!(st.hovered_id.as_deref(), Some(region.id.as_str()));
 
-                let (down_act, _) = st.handle_left_down(cx, cy, &mut cfg, &layout);
-                let (up_act, _) = st.handle_left_up(cx, cy, &mut cfg, &layout);
+                let (down_act, _) = st.handle_left_down(cx, cy, &mut cfg, &mut notch, &layout);
+                let (up_act, _) = st.handle_left_up(cx, cy, &mut cfg, &mut notch, &layout);
 
                 let resolved = down_act.or(up_act).unwrap_or_else(|| {
                     panic!(
@@ -409,10 +495,14 @@ mod tests {
     #[test]
     fn studio_full_navigation_and_slider_drag_flow() {
         let mut cfg = ReplacementTaskbarConfig::default();
+        let mut notch = NotchConfig::default();
         let mut st = StudioInteractionState::default();
 
-        let click_id = |st: &mut StudioInteractionState, cfg: &mut ReplacementTaskbarConfig, id: &str| {
-            let layout = studio_layout(st, cfg);
+        let click_id = |st: &mut StudioInteractionState,
+                        cfg: &mut ReplacementTaskbarConfig,
+                        notch: &mut NotchConfig,
+                        id: &str| {
+            let layout = studio_layout(st, cfg, notch);
             let region = layout
                 .hit_regions
                 .iter()
@@ -421,30 +511,30 @@ mod tests {
                 .clone();
             let cx = region.rect.x + region.rect.w * 0.5;
             let cy = region.rect.y + region.rect.h * 0.5;
-            let (down, _) = st.handle_left_down(cx, cy, cfg, &layout);
-            let (up, _) = st.handle_left_up(cx, cy, cfg, &layout);
+            let (down, _) = st.handle_left_down(cx, cy, cfg, notch, &layout);
+            let (up, _) = st.handle_left_up(cx, cy, cfg, notch, &layout);
             down.or(up).expect("action from click")
         };
 
         // Switch Appearance controls
-        let act = click_id(&mut st, &mut cfg, "layout-dock");
+        let act = click_id(&mut st, &mut cfg, &mut notch, "layout-dock");
         assert_eq!(cfg.layout, BarLayout::FloatingDock);
         assert!(act.reposition && act.sync_shell);
 
-        let act = click_id(&mut st, &mut cfg, "glass-prism");
+        let act = click_id(&mut st, &mut cfg, &mut notch, "glass-prism");
         assert_eq!(cfg.glass_style, GlassStyle::CrystalPrism);
         assert!(act.config_changed);
 
-        let act = click_id(&mut st, &mut cfg, "theme-daylight");
+        let act = click_id(&mut st, &mut cfg, &mut notch, "theme-daylight");
         assert_eq!(cfg.theme, BarTheme::DaylightGlass);
         assert!(act.theme_changed);
 
         // Navigate to Dimensions & drag height slider to 100%
-        let nav_dim = click_id(&mut st, &mut cfg, "nav-dimensions");
+        let nav_dim = click_id(&mut st, &mut cfg, &mut notch, "nav-dimensions");
         assert!(nav_dim.tab_changed);
         assert_eq!(st.active_tab, StudioTab::Dimensions);
 
-        let dim_layout = studio_layout(&st, &cfg);
+        let dim_layout = studio_layout(&st, &cfg, &notch);
         let slider = dim_layout
             .hit_regions
             .iter()
@@ -452,37 +542,63 @@ mod tests {
             .expect("slider-height")
             .clone();
         let sy = slider.rect.y + slider.rect.h * 0.5;
-        let (down_act, _) = st.handle_left_down(slider.rect.x + slider.rect.w * 0.25, sy, &mut cfg, &dim_layout);
+        let (down_act, _) = st.handle_left_down(
+            slider.rect.x + slider.rect.w * 0.25,
+            sy,
+            &mut cfg,
+            &mut notch,
+            &dim_layout,
+        );
         assert!(down_act.is_some());
-        let (drag_act, _) = st.handle_mouse_move(slider.rect.x + slider.rect.w, sy, &mut cfg, &dim_layout);
+        let (drag_act, _) = st.handle_mouse_move(
+            slider.rect.x + slider.rect.w,
+            sy,
+            &mut cfg,
+            &mut notch,
+            &dim_layout,
+        );
         assert!(drag_act.is_some());
         assert!((cfg.bar_height - 64.0).abs() < 0.01);
-        let (_, dirty_up) = st.handle_left_up(slider.rect.x + slider.rect.w, sy, &mut cfg, &dim_layout);
+        let (_, dirty_up) = st.handle_left_up(
+            slider.rect.x + slider.rect.w,
+            sy,
+            &mut cfg,
+            &mut notch,
+            &dim_layout,
+        );
         assert!(dirty_up);
         assert!(st.dragging_slider.is_none());
 
         // Navigate to Shell & Privacy and toggle auto-hide
-        let _ = click_id(&mut st, &mut cfg, "nav-shell");
+        let _ = click_id(&mut st, &mut cfg, &mut notch, "nav-shell");
         assert_eq!(st.active_tab, StudioTab::ShellPrivacy);
-        let toggle_act = click_id(&mut st, &mut cfg, "toggle-auto-hide");
+        let toggle_act = click_id(&mut st, &mut cfg, &mut notch, "toggle-auto-hide");
         assert!(cfg.auto_hide && toggle_act.sync_shell);
 
+        // Navigate to Dynamic Notch and switch to Floating Island
+        let _ = click_id(&mut st, &mut cfg, &mut notch, "nav-notch");
+        assert_eq!(st.active_tab, StudioTab::Notch);
+        let notch_act = click_id(&mut st, &mut cfg, &mut notch, "notch-style-island");
+        assert!(notch_act.notch_changed);
+
         // Navigate to Diagnostics and reset defaults, then close Studio
-        let _ = click_id(&mut st, &mut cfg, "nav-diagnostics");
+        let _ = click_id(&mut st, &mut cfg, &mut notch, "nav-diagnostics");
         assert_eq!(st.active_tab, StudioTab::Diagnostics);
-        let reset_act = click_id(&mut st, &mut cfg, "btn-reset-defaults");
+        let reset_act = click_id(&mut st, &mut cfg, &mut notch, "btn-reset-defaults");
         assert_eq!(cfg, ReplacementTaskbarConfig::default());
+        assert_eq!(notch, NotchConfig::default());
         assert!(reset_act.theme_changed && reset_act.reposition && reset_act.sync_shell);
 
-        let close_act = click_id(&mut st, &mut cfg, "btn-close-studio");
+        let close_act = click_id(&mut st, &mut cfg, &mut notch, "btn-close-studio");
         assert!(close_act.close_studio);
     }
 
     #[test]
     fn studio_drag_off_and_capture_lost_cancel_interactions() {
         let mut cfg = ReplacementTaskbarConfig::default();
+        let mut notch = NotchConfig::default();
         let mut st = StudioInteractionState::default();
-        let layout = studio_layout(&st, &cfg);
+        let layout = studio_layout(&st, &cfg, &notch);
         let region = layout
             .hit_regions
             .iter()
@@ -495,10 +611,11 @@ mod tests {
             region.rect.x + region.rect.w * 0.5,
             region.rect.y + region.rect.h * 0.5,
             &mut cfg,
+            &mut notch,
             &layout,
         );
         assert_eq!(st.pressed_id.as_deref(), Some("layout-full"));
-        let (up_act, _) = st.handle_left_up(5.0, 5.0, &mut cfg, &layout);
+        let (up_act, _) = st.handle_left_up(5.0, 5.0, &mut cfg, &mut notch, &layout);
         assert!(up_act.is_none());
         assert_eq!(cfg.layout, BarLayout::SplitIslands);
 
@@ -507,6 +624,7 @@ mod tests {
             region.rect.x + region.rect.w * 0.5,
             region.rect.y + region.rect.h * 0.5,
             &mut cfg,
+            &mut notch,
             &layout,
         );
         assert!(st.handle_capture_lost());
@@ -520,6 +638,7 @@ mod tests {
             region.rect.x + region.rect.w * 0.5,
             region.rect.y + region.rect.h * 0.5,
             &mut cfg,
+            &mut notch,
             &layout,
         );
         assert!(up_after_lost.is_none());
@@ -530,16 +649,78 @@ mod tests {
             region.rect.x + region.rect.w * 0.5,
             region.rect.y + region.rect.h * 0.5,
             &mut cfg,
+            &mut notch,
             &layout,
         );
         let (ok_act, _) = st.handle_left_up(
             region.rect.x + region.rect.w * 0.5,
             region.rect.y + region.rect.h * 0.5,
             &mut cfg,
+            &mut notch,
             &layout,
         );
         assert!(ok_act.is_some());
         assert_eq!(cfg.layout, BarLayout::FullBar);
+    }
+
+    #[test]
+    fn notch_interaction_tracks_press_release_and_capture_lost() {
+        let notch_cfg = NotchConfig::default();
+        let bar_cfg = ReplacementTaskbarConfig::default();
+        let telemetry = sample_telemetry();
+        let media = MediaTrackInfo {
+            title: "Resonance".to_owned(),
+            artist: "HOME".to_owned(),
+            app_name: "Spotify".to_owned(),
+            is_playing: true,
+            has_session: true,
+        };
+        let (cw, ch) = notch_cfg.canvas_size_pt();
+        let exp = notch_cfg.dimensions_for(NotchMode::Expanded);
+        let tree = build_notch_tree(
+            &notch_cfg,
+            &bar_cfg,
+            &media,
+            &telemetry,
+            None,
+            exp.width_pt,
+            exp.height_pt,
+            exp.radius_pt,
+            1.0,
+            0.0,
+            cw,
+            ch,
+        );
+        let layout = compute_layout(&tree, cw, ch);
+
+        let center_of = |id: &str| {
+            let hr = layout
+                .hit_regions
+                .iter()
+                .find(|h| h.id == id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            (hr.rect.x + hr.rect.w * 0.5, hr.rect.y + hr.rect.h * 0.5)
+        };
+
+        let (px, py) = center_of("notch-prev");
+        let (nx, ny) = center_of("notch-next");
+        let (mx, my) = center_of("notch-mute");
+
+        let mut st = NotchInteractionState::default();
+
+        // Press on prev, release on next -> must NOT fire either command.
+        st.handle_left_down(px, py, &layout);
+        assert_eq!(st.pressed_id.as_deref(), Some("notch-prev"));
+        assert_eq!(st.handle_left_up(nx, ny, &layout), None);
+
+        // Press on mute, CaptureLost -> clears pressed_id and suppresses subsequent LeftUp.
+        st.handle_left_down(mx, my, &layout);
+        assert!(st.handle_capture_lost());
+        assert_eq!(st.handle_left_up(mx, my, &layout), None);
+
+        // Normal press + release on mute fires ToggleMute.
+        st.handle_left_down(mx, my, &layout);
+        assert_eq!(st.handle_left_up(mx, my, &layout), Some(NotchCommand::ToggleMute));
     }
 
     #[test]

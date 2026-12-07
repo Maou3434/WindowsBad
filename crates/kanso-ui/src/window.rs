@@ -27,7 +27,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MWMO_INPUTAVAILABLE,
     MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
     QS_ALLINPUT, RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SendMessageW, SetForegroundWindow,
     SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenuEx, TranslateMessage, WDA_EXCLUDEFROMCAPTURE,
     WDA_NONE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
@@ -122,6 +123,7 @@ pub enum MenuItem {
 struct WindowShared {
     scale: f32,
     taskbar_created_msg: u32,
+    quit_on_destroy: bool,
     interactive_rects: Vec<Rect>,
     tracking_leave: bool,
     releasing_capture: bool,
@@ -142,7 +144,8 @@ pub struct OverlayWindow {
 }
 
 impl OverlayWindow {
-    /// Creates an always-on-top, non-activating click-through-outside-islands overlay window.
+    /// Creates an always-on-top, non-activating click-through-outside-islands primary overlay window
+    /// with a system tray icon and `PostQuitMessage` on destroy.
     pub fn new(
         title: &str,
         x_px: i32,
@@ -151,6 +154,34 @@ impl OverlayWindow {
         height_px: i32,
         scale: f32,
         exclude_from_capture: bool,
+    ) -> WinResult<Self> {
+        Self::create(title, x_px, y_px, width_px, height_px, scale, exclude_from_capture, true)
+    }
+
+    /// Creates a secondary overlay window (e.g., Kanso Notch) sharing the daemon's UI thread
+    /// without installing a duplicate tray icon or posting `WM_QUIT` when destroyed.
+    pub fn new_secondary(
+        title: &str,
+        x_px: i32,
+        y_px: i32,
+        width_px: i32,
+        height_px: i32,
+        scale: f32,
+        exclude_from_capture: bool,
+    ) -> WinResult<Self> {
+        Self::create(title, x_px, y_px, width_px, height_px, scale, exclude_from_capture, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create(
+        title: &str,
+        x_px: i32,
+        y_px: i32,
+        width_px: i32,
+        height_px: i32,
+        scale: f32,
+        exclude_from_capture: bool,
+        primary: bool,
     ) -> WinResult<Self> {
         let class_name: Vec<u16> = "KansoOverlayWindowClass\0".encode_utf16().collect();
         let title_w: Vec<u16> = format!("{title}\0").encode_utf16().collect();
@@ -193,6 +224,7 @@ impl OverlayWindow {
             let shared = Box::new(RefCell::new(WindowShared {
                 scale: scale.max(1.0),
                 taskbar_created_msg,
+                quit_on_destroy: primary,
                 interactive_rects: Vec::new(),
                 tracking_leave: false,
                 releasing_capture: false,
@@ -219,7 +251,9 @@ impl OverlayWindow {
                 click_through: Cell::new(false),
                 last_region_px: RefCell::new(None),
             };
-            win.install_tray_icon();
+            if primary {
+                win.install_tray_icon();
+            }
             Ok(win)
         }
     }
@@ -232,6 +266,18 @@ impl OverlayWindow {
     #[must_use]
     pub fn hwnd_raw(&self) -> isize {
         self.hwnd.0 as isize
+    }
+
+    /// Returns `true` when queued [`OverlayEvent`]s are waiting to be drained (Invariant #7).
+    #[must_use]
+    pub fn has_events(&self) -> bool {
+        !self.shared.borrow().events.is_empty()
+    }
+
+    /// Drains queued [`OverlayEvent`]s for a secondary overlay without pumping Win32 messages
+    /// (since the primary overlay's `wait_for_events` / `poll_events` already pumps the thread queue).
+    pub fn take_events(&self) -> Vec<OverlayEvent> {
+        std::mem::take(&mut self.shared.borrow_mut().events)
     }
 
     /// Thread-safe wakeup signal to nudge the UI message loop from worker threads.
@@ -313,13 +359,23 @@ impl OverlayWindow {
         if self.click_through.get() == transparent {
             return;
         }
-        // SAFETY: Toggling `WS_EX_TRANSPARENT` on our own overlay HWND for cross-process click-through.
+        // SAFETY: Toggling `WS_EX_TRANSPARENT` on our own overlay HWND and flushing Win32's
+        // cached extended style via `SWP_FRAMECHANGED` so hit-testing updates immediately.
         unsafe {
             let cur = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
             let flag = WS_EX_TRANSPARENT.0 as isize;
             let next = if transparent { cur | flag } else { cur & !flag };
             if next != cur {
                 SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
             }
         }
         self.click_through.set(transparent);
@@ -771,7 +827,9 @@ unsafe extern "system" fn wnd_proc(
                 LRESULT(0)
             }
             WM_DESTROY => {
-                PostQuitMessage(0);
+                if shared.borrow().quit_on_destroy {
+                    PostQuitMessage(0);
+                }
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -1309,5 +1367,71 @@ mod tests {
             assert_ne!(big.0, 0, "expected non-null ICON_BIG on AppWindow");
             assert_ne!(small.0, 0, "expected non-null ICON_SMALL on AppWindow");
         }
+    }
+
+    #[test]
+    fn secondary_overlay_destroy_does_not_post_wm_quit_and_supports_has_events() {
+        let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let primary = OverlayWindow::new("Kanso Primary Test", 0, 0, 300, 60, 1.0, true)
+            .expect("create primary OverlayWindow");
+        let secondary =
+            OverlayWindow::new_secondary("Kanso Secondary Notch Test", 0, 0, 300, 120, 1.0, true)
+                .expect("create secondary OverlayWindow");
+        let _ = primary.poll_events();
+        let _ = secondary.take_events();
+
+        // SAFETY: Posting a synthetic click to the secondary overlay verifies `has_events`
+        // and `wait_for_events` wakeup without starving sibling windows (Invariant #7).
+        unsafe {
+            let lp = make_lparam(40, 20);
+            let _ = PostMessageW(Some(secondary.hwnd()), WM_LBUTTONDOWN, WPARAM(1), lp);
+            let _ = PostMessageW(Some(secondary.hwnd()), WM_LBUTTONUP, WPARAM(0), lp);
+        }
+        let _ = primary.wait_for_events(Some(200));
+        assert!(secondary.has_events(), "secondary overlay should report queued events");
+        let sec_events = secondary.take_events();
+        assert!(
+            matches!(
+                sec_events.as_slice(),
+                [OverlayEvent::LeftDown { .. }, OverlayEvent::LeftUp { .. }]
+            ),
+            "expected [LeftDown, LeftUp], got {sec_events:?}"
+        );
+
+        // Dropping the secondary overlay must NOT emit `WM_QUIT` on the thread queue.
+        drop(secondary);
+        let after_drop = primary.poll_events();
+        assert!(
+            !after_drop.iter().any(|e| matches!(e, OverlayEvent::Quit)),
+            "dropping secondary overlay must not post WM_QUIT, got {after_drop:?}"
+        );
+    }
+
+    #[test]
+    fn apply_click_through_style_toggles_ws_ex_transparent_cleanly() {
+        let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let overlay =
+            OverlayWindow::new_secondary("Kanso ClickThrough Test", 0, 0, 300, 60, 1.0, true)
+                .expect("create secondary OverlayWindow");
+        let flag = WS_EX_TRANSPARENT.0 as isize;
+
+        overlay.set_interactive_regions(Vec::new(), &[], false);
+        // SAFETY: Reading extended window style on our own live test HWND.
+        let style_transparent = unsafe { GetWindowLongPtrW(overlay.hwnd(), GWL_EXSTYLE) };
+        assert_ne!(
+            style_transparent & flag,
+            0,
+            "expected WS_EX_TRANSPARENT to be set when allow_input is false"
+        );
+
+        let rect = Rect::new(10.0, 10.0, 120.0, 40.0);
+        overlay.set_interactive_regions(vec![rect], &[rect], true);
+        // SAFETY: Reading extended window style after clearing click-through.
+        let style_interactive = unsafe { GetWindowLongPtrW(overlay.hwnd(), GWL_EXSTYLE) };
+        assert_eq!(
+            style_interactive & flag,
+            0,
+            "expected WS_EX_TRANSPARENT to be cleared when allow_input is true"
+        );
     }
 }

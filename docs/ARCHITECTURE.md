@@ -9,8 +9,9 @@
 ```mermaid
 flowchart LR
     subgraph Daemon["apps/kanso-daemon (bin: kanso-daemon)"]
-        MAIN["main.rs (Blocking Event Loop, Spring Pop-Out, Tray, Poller, Auto-Hide, Backdrop & Hotkeys)"]
+        MAIN["main.rs (Blocking Event Loop, Spring Pop-Out, Tray, Poller, Media Worker, Auto-Hide, Backdrop & Hotkeys)"]
         VIEW["bar_view.rs (Declarative UiNode Taskbar Tree, Tooltips & GlassParams Mapping)"]
+        NVIEW["notch_view.rs (Declarative Dynamic Notch Tree & Minimal Top Indicator)"]
         STUDIO["studio_view.rs (On-Demand Two-Pane Kanso Studio Settings & Modules Window)"]
     end
 
@@ -26,8 +27,9 @@ flowchart LR
         WIN["window.rs (OverlayWindow, AppWindow, SingleInstanceGuard, Win32 Menus, Tray)"]
     end
 
-    subgraph Domain["crates/kanso-taskbar"]
-        TB["lib.rs (BarLayout, BarTheme, GlassStyle, AutoHideController, BackdropPacer, Order Migration)"]
+    subgraph Domain["crates/kanso-taskbar & crates/kanso-notch"]
+        TB["kanso-taskbar (BarLayout, BarTheme, GlassStyle, AutoHideController, BackdropPacer, Order Migration)"]
+        NOTCH["kanso-notch (NotchConfig, NotchStyle, NotchSurface, NotchController, Top-Bezel Trigger)"]
     end
 
     subgraph Indexer["crates/kanso-indexer"]
@@ -39,7 +41,8 @@ flowchart LR
         WINS["windows.rs (EnumWindows, DWMWA_CLOAKED, UWP Child PID, 64x64 RGBA Icons)"]
         BKG["backdrop.rs (Persistent DesktopStripCapturer BGRA8 DIB + COLORONCOLOR StretchBlt)"]
         ACT["actions.rs (SetForegroundWindow, ShellExecuteW, SendInput Chords)"]
-        HK["hotkeys.rs (Background WH_KEYBOARD_LL Hook for Win+1..0 & Win+Shift+1..0)"]
+        HK["hotkeys.rs (Background WH_KEYBOARD_LL Hook for Win+1..0, Win+Shift+1..0 & Win+A)"]
+        MEDIA["media.rs (Dedicated WinRT GSMTC Session Poller & Transport Command Executor)"]
         TEL["telemetry.rs (GetSystemTimes, GlobalMemoryStatusEx, GetSystemPowerStatus)"]
         MFT["mft.rs / fs_crawl.rs / process_metrics.rs (Raw MFT/USN, Parallel Crawl, Process CPU/RAM)"]
     end

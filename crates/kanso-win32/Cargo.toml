@@ -6,6 +6,7 @@ license.workspace = true
 description = "Zero-registry Win32 shell, window enumeration, icon extraction, backdrop capture, and desktop actions for Kanso"
 
 [target.'cfg(target_os = "windows")'.dependencies]
+windows.workspace = true
 windows-sys.workspace = true
 
 [lints]

@@ -175,6 +175,21 @@ pub fn is_windows_shell_flyout_open() -> bool {
     }
 }
 
+/// Returns `true` when the active foreground window covers the entire **primary** monitor
+/// (e.g., borderless fullscreen game or fullscreen video player), excluding the Windows desktop
+/// (`Progman` / `WorkerW`) and normal captioned maximized windows (`WS_CAPTION`).
+#[must_use]
+pub fn is_fullscreen_app_active() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::is_fullscreen_app_active()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 /// Returns the current foreground `HWND` identifier (`0` if unavailable), used to wake glass
 /// capture immediately on Alt-Tab and window switches.
 #[must_use]
@@ -222,7 +237,8 @@ mod win_imp {
     use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows_sys::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+        GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+        MonitorFromPoint, MonitorFromWindow,
     };
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
     use windows_sys::Win32::System::Threading::{
@@ -233,9 +249,9 @@ mod win_imp {
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, SetProcessDpiAwarenessContext,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowExW, FindWindowW, GetCursorPos, GetForegroundWindow, GetWindowRect,
-        GetWindowThreadProcessId, IsWindowVisible, SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_HIDE,
-        SW_SHOWNOACTIVATE, ShowWindow, SystemParametersInfoW,
+        FindWindowExW, FindWindowW, GWL_STYLE, GetClassNameW, GetCursorPos, GetForegroundWindow,
+        GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, SPI_SETWORKAREA,
+        SPIF_SENDCHANGE, SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow, SystemParametersInfoW, WS_CAPTION,
     };
 
     const SHELL_TRAY_WND: &[u16] = &[
@@ -385,6 +401,58 @@ mod win_imp {
 
         LAST_FG.with(|cell| cell.set((fg_key, is_flyout)));
         is_flyout
+    }
+
+    pub fn is_fullscreen_app_active() -> bool {
+        // SAFETY: Querying foreground HWND class name, style, window rect, and primary monitor bounds.
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_null() || IsWindowVisible(fg) == 0 {
+                return false;
+            }
+            let mut cls = [0u16; 64];
+            let len = GetClassNameW(fg, cls.as_mut_ptr(), cls.len() as i32);
+            if len > 0 {
+                let name = String::from_utf16_lossy(&cls[..len as usize]);
+                if name == "Progman"
+                    || name == "WorkerW"
+                    || name == "Shell_TrayWnd"
+                    || name == "Shell_SecondaryTrayWnd"
+                    || name == "KansoOverlayWindowClass"
+                {
+                    return false;
+                }
+            }
+            // Normal maximized desktop windows (Chrome, VS Code, Explorer) still have WS_CAPTION;
+            // only borderless/captionless windows covering the primary monitor count as fullscreen.
+            let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+            if (style & WS_CAPTION) == WS_CAPTION {
+                return false;
+            }
+            let primary_hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let fg_hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+            if primary_hmon.is_null() || fg_hmon != primary_hmon {
+                return false;
+            }
+            let mut wr = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(fg, &raw mut wr) == 0 {
+                return false;
+            }
+            let mut info: MONITORINFO = MaybeUninit::zeroed().assume_init();
+            info.cbSize = size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(primary_hmon, &raw mut info) == 0 {
+                return false;
+            }
+            wr.left <= info.rcMonitor.left
+                && wr.top <= info.rcMonitor.top
+                && wr.right >= info.rcMonitor.right
+                && wr.bottom >= info.rcMonitor.bottom
+        }
     }
 
     pub fn foreground_window_id() -> isize {

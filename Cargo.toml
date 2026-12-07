@@ -4,6 +4,7 @@ members = [
     "crates/kanso-core",
     "crates/kanso-win32",
     "crates/kanso-taskbar",
+    "crates/kanso-notch",
     "crates/kanso-ui",
     "crates/kanso-indexer",
     "apps/kanso-daemon",
@@ -22,6 +23,7 @@ license = "MIT"
 kanso-core = { path = "crates/kanso-core" }
 kanso-win32 = { path = "crates/kanso-win32" }
 kanso-taskbar = { path = "crates/kanso-taskbar" }
+kanso-notch = { path = "crates/kanso-notch" }
 kanso-ui = { path = "crates/kanso-ui" }
 kanso-indexer = { path = "crates/kanso-indexer" }
 blake3 = "1.8"
@@ -31,6 +33,7 @@ rustc-hash = "2"
 taffy = "0.15"
 windows-numerics = "0.3"
 windows = { version = "0.62", features = [
+    "Media_Control",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",

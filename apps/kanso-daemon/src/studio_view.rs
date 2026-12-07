@@ -5,6 +5,7 @@
 //! App Theme Sync) in one extensible native window that drops to 0 MB RAM when closed.
 
 use kanso_core::RgbaColor;
+use kanso_notch::{NotchConfig, NotchStyle, NotchSurface};
 use kanso_taskbar::{BarLayout, BarPosition, BarTheme, GlassStyle, ReplacementTaskbarConfig};
 use kanso_ui::{Align, Insets, TextStyle, UiNode};
 
@@ -18,6 +19,7 @@ pub enum StudioTab {
     Dimensions,
     ShellPrivacy,
     Shortcuts,
+    Notch,
     Modules,
     Diagnostics,
 }
@@ -30,6 +32,7 @@ impl StudioTab {
             Self::Dimensions => "nav-dimensions",
             Self::ShellPrivacy => "nav-shell",
             Self::Shortcuts => "nav-shortcuts",
+            Self::Notch => "nav-notch",
             Self::Modules => "nav-modules",
             Self::Diagnostics => "nav-diagnostics",
         }
@@ -42,6 +45,7 @@ impl StudioTab {
             Self::Dimensions => "Dimensions & Optics",
             Self::ShellPrivacy => "Shell & Privacy",
             Self::Shortcuts => "Keyboard Shortcuts",
+            Self::Notch => "Dynamic Notch",
             Self::Modules => "Kanso Modules",
             Self::Diagnostics => "Diagnostics & Recovery",
         }
@@ -53,7 +57,8 @@ impl StudioTab {
             Self::Appearance => "Taskbar layout, Liquid Glass material, color theme, and screen edge",
             Self::Dimensions => "Fine-tune height, corner radius, floating margin, frost, and refraction",
             Self::ShellPrivacy => "Native Windows taskbar replacement, work area, auto-hide, and capture privacy",
-            Self::Shortcuts => "Global Win + 1..0 slot switching and quick ergonomics reference",
+            Self::Shortcuts => "Global Win + 1..0 and Win + A keyboard hooks and ergonomics reference",
+            Self::Notch => "Top-center MacBook & NotchPixel island with live Now Playing media and system HUD",
             Self::Modules => "Pluggable Kanso desktop customizer modules (Taskbar, Notch, DWM, Theme Sync)",
             Self::Diagnostics => "Zero-registry safety audit, display geometry, and instant taskbar recovery",
         }
@@ -65,6 +70,7 @@ impl StudioTab {
 pub struct StudioAction {
     pub tab_changed: bool,
     pub config_changed: bool,
+    pub notch_changed: bool,
     pub reposition: bool,
     pub sync_shell: bool,
     pub screenshots_changed: bool,
@@ -76,12 +82,13 @@ pub struct StudioAction {
     pub status_message: Option<String>,
 }
 
-/// Applies a Studio button click or slider drag (`slider_t` in `0.0..=1.0`) to `cfg` and `tab`.
+/// Applies a Studio button click or slider drag (`slider_t` in `0.0..=1.0`) to `cfg`, `notch`, and `tab`.
 #[must_use]
 pub fn apply_studio_interaction(
     hit_id: &str,
     slider_t: Option<f32>,
     cfg: &mut ReplacementTaskbarConfig,
+    notch: &mut NotchConfig,
     tab: &mut StudioTab,
 ) -> StudioAction {
     let mut act = StudioAction::default();
@@ -102,6 +109,10 @@ pub fn apply_studio_interaction(
         }
         "nav-shortcuts" => {
             *tab = StudioTab::Shortcuts;
+            act.tab_changed = true;
+        }
+        "nav-notch" => {
+            *tab = StudioTab::Notch;
             act.tab_changed = true;
         }
         "nav-modules" => {
@@ -262,9 +273,68 @@ pub fn apply_studio_interaction(
             act.reset_order = true;
             act.status_message = Some("Reset custom taskbar icon order".to_owned());
         }
+        "notch-mode-off" => {
+            notch.enabled = false;
+            act.notch_changed = true;
+            act.status_message = Some("Dynamic Notch disabled".to_owned());
+        }
+        "notch-mode-indicator" => {
+            notch.enabled = true;
+            notch.auto_hide = true;
+            act.notch_changed = true;
+            act.status_message = Some("Notch set to click-through top indicator".to_owned());
+        }
+        "notch-mode-always" => {
+            notch.enabled = true;
+            notch.auto_hide = false;
+            act.notch_changed = true;
+            act.status_message = Some("Notch set to always-visible compact bar".to_owned());
+        }
+        "notch-style-macbook" => {
+            notch.style = NotchStyle::MacBookNotch;
+            act.notch_changed = true;
+            act.status_message = Some("Notch style set to MacBook Notch".to_owned());
+        }
+        "notch-style-island" => {
+            notch.style = NotchStyle::FloatingIsland;
+            act.notch_changed = true;
+            act.status_message = Some("Notch style set to Floating Island".to_owned());
+        }
+        "notch-surface-obsidian" => {
+            notch.surface = NotchSurface::Obsidian;
+            act.notch_changed = true;
+            act.status_message = Some("Notch surface set to Obsidian".to_owned());
+        }
+        "notch-surface-glass" => {
+            notch.surface = NotchSurface::LiquidGlass;
+            act.notch_changed = true;
+            act.status_message = Some("Notch surface set to Liquid Glass".to_owned());
+        }
+        "slider-notch-width" => {
+            notch.width_scale = (0.85 + t * 0.40).clamp(0.85, 1.25);
+            act.notch_changed = true;
+        }
+        "toggle-notch-hover" => {
+            notch.expand_on_hover = !notch.expand_on_hover;
+            act.notch_changed = true;
+        }
+        "toggle-notch-win-a" => {
+            notch.enable_win_a_shortcut = !notch.enable_win_a_shortcut;
+            act.notch_changed = true;
+        }
+        "toggle-notch-media" => {
+            notch.show_media = !notch.show_media;
+            act.notch_changed = true;
+        }
+        "toggle-notch-fullscreen" => {
+            notch.auto_hide_fullscreen = !notch.auto_hide_fullscreen;
+            act.notch_changed = true;
+        }
         "btn-reset-defaults" => {
             *cfg = ReplacementTaskbarConfig::default();
+            *notch = NotchConfig::default();
             act.config_changed = true;
+            act.notch_changed = true;
             act.reposition = true;
             act.sync_shell = true;
             act.screenshots_changed = true;
@@ -598,6 +668,7 @@ fn build_live_preview_stage(cfg: &ReplacementTaskbarConfig, p: StudioPalette) ->
 fn build_tab_body(
     tab: StudioTab,
     cfg: &ReplacementTaskbarConfig,
+    notch: &NotchConfig,
     p: StudioPalette,
     hovered_id: Option<&str>,
     monitor_info: &str,
@@ -788,12 +859,20 @@ fn build_tab_body(
             section_card(
                 p,
                 "GLOBAL KEYBOARD HOOK",
-                vec![setting_row(
-                    p,
-                    "Enable Win + 1..0 Slot Shortcuts",
-                    "In-memory WH_KEYBOARD_LL hook — unhooks cleanly on quit",
-                    toggle_switch(p, "toggle-shortcuts", cfg.enable_win_number_shortcuts),
-                )],
+                vec![
+                    setting_row(
+                        p,
+                        "Enable Win + 1..0 Slot Shortcuts",
+                        "In-memory WH_KEYBOARD_LL hook — unhooks cleanly on quit",
+                        toggle_switch(p, "toggle-shortcuts", cfg.enable_win_number_shortcuts),
+                    ),
+                    setting_row(
+                        p,
+                        "Enable Win + A Dynamic Notch Shortcut",
+                        "Summon/dismiss Kanso Notch and suppress Windows Quick Settings",
+                        toggle_switch(p, "toggle-notch-win-a", notch.enable_win_a_shortcut),
+                    ),
+                ],
             ),
             section_card(
                 p,
@@ -847,6 +926,139 @@ fn build_tab_body(
                                 TextStyle::new(10.0, 650, p.text).tabular(),
                             )),
                     ),
+                    setting_row(
+                        p,
+                        "Win + A",
+                        "Toggle Kanso Dynamic Notch expanded hub without opening native Quick Settings",
+                        UiNode::row()
+                            .h(22.0)
+                            .pad(Insets::xy(8.0, 0.0))
+                            .radius(6.0)
+                            .fill(p.chip_bg)
+                            .border(0.6, p.border)
+                            .align_items(Align::Center)
+                            .child(UiNode::label(
+                                "Win + A",
+                                TextStyle::new(10.0, 650, p.text).tabular(),
+                            )),
+                    ),
+                ],
+            ),
+        ],
+        StudioTab::Notch => vec![
+            section_card(
+                p,
+                "NOTCH APPEARANCE & MODE",
+                vec![
+                    setting_row(
+                        p,
+                        "Notch Visibility",
+                        if cfg.position == BarPosition::Top {
+                            "Yields automatically while taskbar is anchored to Top"
+                        } else {
+                            "Faded click-through top indicator or always-visible bar"
+                        },
+                        segmented_control(
+                            p,
+                            hovered_id,
+                            &[
+                                ("notch-mode-off", "Off", !notch.enabled),
+                                (
+                                    "notch-mode-indicator",
+                                    "Top Indicator",
+                                    notch.enabled && notch.auto_hide,
+                                ),
+                                (
+                                    "notch-mode-always",
+                                    "Always On",
+                                    notch.enabled && !notch.auto_hide,
+                                ),
+                            ],
+                        ),
+                    ),
+                    setting_row(
+                        p,
+                        "Notch Style",
+                        "Flush top-bezel MacBook Notch or detached Floating Island",
+                        segmented_control(
+                            p,
+                            hovered_id,
+                            &[
+                                (
+                                    "notch-style-macbook",
+                                    "MacBook Notch",
+                                    notch.style == NotchStyle::MacBookNotch,
+                                ),
+                                (
+                                    "notch-style-island",
+                                    "Floating Island",
+                                    notch.style == NotchStyle::FloatingIsland,
+                                ),
+                            ],
+                        ),
+                    ),
+                    setting_row(
+                        p,
+                        "Surface Material",
+                        "Deep obsidian black shell or live HLSL Liquid Glass",
+                        segmented_control(
+                            p,
+                            hovered_id,
+                            &[
+                                (
+                                    "notch-surface-obsidian",
+                                    "Obsidian",
+                                    notch.surface == NotchSurface::Obsidian,
+                                ),
+                                (
+                                    "notch-surface-glass",
+                                    "Liquid Glass",
+                                    notch.surface == NotchSurface::LiquidGlass,
+                                ),
+                            ],
+                        ),
+                    ),
+                    setting_row(
+                        p,
+                        "Width Scale",
+                        "Adjust horizontal footprint of compact and expanded states",
+                        slider_control(
+                            p,
+                            "slider-notch-width",
+                            ((notch.width_scale - 0.85) / 0.40).clamp(0.0, 1.0),
+                            format!("{:.0}%", notch.width_scale * 100.0),
+                        ),
+                    ),
+                ],
+            ),
+            section_card(
+                p,
+                "BEHAVIOR & LIVE MODULES",
+                vec![
+                    setting_row(
+                        p,
+                        "Expand on Top-Bezel Hover",
+                        "Spring open on top-center bezel hover without blocking Chrome tabs",
+                        toggle_switch(p, "toggle-notch-hover", notch.expand_on_hover),
+                    ),
+                    setting_row(
+                        p,
+                        "Win + A Summon Shortcut",
+                        "Open or dismiss the Notch with Win + A (suppresses Quick Settings)",
+                        toggle_switch(p, "toggle-notch-win-a", notch.enable_win_a_shortcut),
+                    ),
+                    setting_row(
+                        p,
+                        "Now Playing Media (GSMTC)",
+                        "Show active track, animated equalizer, and Play/Pause/Skip controls",
+                        toggle_switch(p, "toggle-notch-media", notch.show_media),
+                    ),
+                    setting_row(
+                        p,
+                        "Auto-Hide in Fullscreen",
+                        "Collapse automatically during borderless fullscreen games and videos",
+                        toggle_switch(p, "toggle-notch-fullscreen", notch.auto_hide_fullscreen),
+                    ),
                 ],
             ),
         ],
@@ -869,14 +1081,21 @@ fn build_tab_body(
                 setting_row(
                     p,
                     "Dynamic Notch / Island (kanso-notch)",
-                    "Top-center morphing island: GSMTC media, local File Shelf, clipboard, gaming HUD",
+                    "Top-center morphing MacBook / NotchPixel island with live GSMTC media & system HUD",
                     UiNode::row()
                         .h(22.0)
                         .pad(Insets::xy(8.0, 0.0))
                         .radius(6.0)
-                        .fill(p.chip_bg)
+                        .fill(if notch.enabled { p.ok_bg } else { p.chip_bg })
                         .align_items(Align::Center)
-                        .child(UiNode::label("Planned", TextStyle::new(10.0, 600, p.text_muted))),
+                        .child(UiNode::label(
+                            if notch.enabled { "Active" } else { "Disabled" },
+                            TextStyle::new(
+                                10.0,
+                                if notch.enabled { 650 } else { 600 },
+                                if notch.enabled { p.ok_text } else { p.text_muted },
+                            ),
+                        )),
                 ),
                 setting_row(
                     p,
@@ -972,9 +1191,11 @@ fn build_tab_body(
 /// Builds the complete declarative `UiNode` tree for the dedicated two-pane **Kanso Studio** window.
 #[allow(clippy::too_many_arguments)]
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn build_studio_tree(
     tab: StudioTab,
     cfg: &ReplacementTaskbarConfig,
+    notch: &NotchConfig,
     hovered_id: Option<&str>,
     status_line: &str,
     monitor_info: &str,
@@ -1047,6 +1268,7 @@ pub fn build_studio_tree(
                         .pad(Insets::xy(8.0, 2.0))
                         .child(UiNode::label("WORKSPACE", TextStyle::new(9.5, 700, p.text_muted))),
                 )
+                .child(nav_item(p, StudioTab::Notch, "Dynamic Notch", tab, hovered_id))
                 .child(nav_item(p, StudioTab::Modules, "Modules", tab, hovered_id))
                 .child(nav_item(p, StudioTab::Diagnostics, "Diagnostics", tab, hovered_id)),
         )
@@ -1120,7 +1342,7 @@ pub fn build_studio_tree(
                 )),
         );
 
-    let body_cards = build_tab_body(tab, cfg, p, hovered_id, monitor_info);
+    let body_cards = build_tab_body(tab, cfg, notch, p, hovered_id, monitor_info);
     let body = UiNode::col()
         .grow(1.0)
         .pad(Insets::xy(22.0, 14.0))
@@ -1165,6 +1387,7 @@ mod tests {
     #[test]
     fn studio_renders_all_tabs_in_dark_and_daylight_themes() {
         let mut cfg = ReplacementTaskbarConfig::default();
+        let notch = NotchConfig::default();
         for theme in [BarTheme::ObsidianGlass, BarTheme::DaylightGlass] {
             cfg.theme = theme;
             for tab in [
@@ -1172,12 +1395,14 @@ mod tests {
                 StudioTab::Dimensions,
                 StudioTab::ShellPrivacy,
                 StudioTab::Shortcuts,
+                StudioTab::Notch,
                 StudioTab::Modules,
                 StudioTab::Diagnostics,
             ] {
                 let tree = build_studio_tree(
                     tab,
                     &cfg,
+                    &notch,
                     None,
                     "Ready · Zero Registry",
                     "2560 × 1440 @ 150%",
@@ -1188,6 +1413,18 @@ mod tests {
                 assert!(res.hit_regions.iter().any(|h| h.id == "btn-close-studio"));
                 assert!(res.hit_regions.iter().any(|h| h.id == "btn-restore-quit"));
                 assert!(res.hit_regions.iter().any(|h| h.id == tab.hit_id()));
+                if tab == StudioTab::Notch {
+                    for hr in &res.hit_regions {
+                        if !hr.id.starts_with("nav-") && hr.id != "btn-restore-quit" {
+                            assert!(
+                                hr.rect.y + hr.rect.h <= 609.0,
+                                "Notch tab control '{}' overflows 940x640 footer (bottom = {:.1})",
+                                hr.id,
+                                hr.rect.y + hr.rect.h
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -1195,27 +1432,36 @@ mod tests {
     #[test]
     fn studio_interactions_update_layout_glass_sliders_toggles_and_defaults() {
         let mut cfg = ReplacementTaskbarConfig::default();
+        let mut notch = NotchConfig::default();
         let mut tab = StudioTab::Appearance;
 
-        let act = apply_studio_interaction("layout-dock", None, &mut cfg, &mut tab);
+        let act = apply_studio_interaction("layout-dock", None, &mut cfg, &mut notch, &mut tab);
         assert_eq!(cfg.layout, BarLayout::FloatingDock);
         assert!(act.reposition && act.sync_shell);
 
-        let act = apply_studio_interaction("glass-prism", None, &mut cfg, &mut tab);
+        let act = apply_studio_interaction("glass-prism", None, &mut cfg, &mut notch, &mut tab);
         assert_eq!(cfg.glass_style, GlassStyle::CrystalPrism);
         assert!(act.config_changed);
 
-        let _ = apply_studio_interaction("slider-height", Some(1.0), &mut cfg, &mut tab);
+        let _ = apply_studio_interaction("slider-height", Some(1.0), &mut cfg, &mut notch, &mut tab);
         assert!((cfg.bar_height - 64.0).abs() < 0.01);
 
-        let _ = apply_studio_interaction("slider-frost", Some(0.25), &mut cfg, &mut tab);
+        let _ = apply_studio_interaction("slider-frost", Some(0.25), &mut cfg, &mut notch, &mut tab);
         assert!((cfg.glass_frost - 0.25).abs() < 0.01);
 
-        let act = apply_studio_interaction("toggle-auto-hide", None, &mut cfg, &mut tab);
+        let act = apply_studio_interaction("toggle-auto-hide", None, &mut cfg, &mut notch, &mut tab);
         assert!(cfg.auto_hide && act.sync_shell);
 
-        let act = apply_studio_interaction("btn-reset-defaults", None, &mut cfg, &mut tab);
+        let act = apply_studio_interaction("notch-style-island", None, &mut cfg, &mut notch, &mut tab);
+        assert_eq!(notch.style, NotchStyle::FloatingIsland);
+        assert!(act.notch_changed);
+
+        let act = apply_studio_interaction("toggle-notch-win-a", None, &mut cfg, &mut notch, &mut tab);
+        assert!(!notch.enable_win_a_shortcut && act.notch_changed);
+
+        let act = apply_studio_interaction("btn-reset-defaults", None, &mut cfg, &mut notch, &mut tab);
         assert_eq!(cfg, ReplacementTaskbarConfig::default());
-        assert!(act.reposition && act.sync_shell && act.theme_changed);
+        assert_eq!(notch, NotchConfig::default());
+        assert!(act.reposition && act.sync_shell && act.theme_changed && act.notch_changed);
     }
 }

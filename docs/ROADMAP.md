@@ -35,6 +35,6 @@ flowchart LR
 ---
 
 ## Phase 4 — Dynamic Notch, Global DWM Theming & Multi-Monitor (`v0.5+` · Planned)
-- [ ] **Dynamic Notch / Island (`kanso-notch`)**: Top-center morphing pill with WinRT `GSMTC` Now Playing media controls, local File Shelf, clipboard history, audio/brightness OSD, and fullscreen gaming HUD.
+- [x] **Dynamic Notch / Island (`kanso-notch`)**: Top-center morphing MacBook Notch & Floating Island pill with faded click-through top-bezel indicator, `Win + A` shortcut, dedicated WinRT `GSMTC` Now Playing media controls, system telemetry strip, fullscreen auto-hide, and Kanso Studio tab. (Upcoming Step 2: local File Shelf, clipboard history, and Volume/Charging OSD pills.)
 - [ ] **Global DWM Window Styler & Optional Tiling (`kanso-wm`)**: Zero-injection `DwmSetWindowAttribute` borders, titlebars, corners, Mica/Acrylic, and optional BSP tiling/workspaces across all Windows apps.
 - [ ] **Wallpaper Palette & Safe App Theme Sync (`kanso-sync`)**: OKLCH palette extraction syncing Windows Terminal, VS Code, Zen/Firefox, and user templates, plus multi-monitor secondary bars.

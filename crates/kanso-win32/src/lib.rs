@@ -11,6 +11,7 @@ pub mod actions;
 pub mod backdrop;
 pub mod fs_crawl;
 pub mod hotkeys;
+pub mod media;
 pub mod mft;
 pub mod process_metrics;
 pub mod shell;
@@ -23,8 +24,10 @@ pub use fs_crawl::{
     crawl_directory_parallel,
 };
 pub use hotkeys::{
-    WinNumberHotkey, map_vk_to_taskbar_slot, start_win_number_hook, stop_win_number_hook,
+    VK_NOTCH_TOGGLE, WinNumberHotkey, map_vk_to_taskbar_slot, set_notch_toggle_handler,
+    start_win_number_hook, stop_win_number_hook,
 };
+pub use media::{MediaCommand, MediaSessionPoller, MediaSnapshot, friendly_media_app_name};
 pub use mft::{
     NTFS_ROOT_RECORD_ID, RECORD_FLAG_HIDDEN, RECORD_FLAG_IS_DIR, RECORD_FLAG_REPARSE,
     RECORD_FLAG_SYSTEM, RawFileRecord, UsnChangeEvent, UsnChangeKind, UsnJournalCheckpoint,

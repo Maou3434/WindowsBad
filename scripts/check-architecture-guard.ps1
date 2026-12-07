@@ -48,10 +48,11 @@ function Get-InternalCargoDeps {
 $allowedDag = @{
     "crates\kanso-core\Cargo.toml"    = @()
     "crates\kanso-win32\Cargo.toml"   = @()
+    "crates\kanso-notch\Cargo.toml"   = @()
     "crates\kanso-ui\Cargo.toml"      = @("kanso-core")
     "crates\kanso-taskbar\Cargo.toml" = @("kanso-core", "kanso-win32")
     "crates\kanso-indexer\Cargo.toml" = @("kanso-win32")
-    "apps\kanso-daemon\Cargo.toml"    = @("kanso-core", "kanso-win32", "kanso-taskbar", "kanso-ui", "kanso-indexer")
+    "apps\kanso-daemon\Cargo.toml"    = @("kanso-core", "kanso-win32", "kanso-taskbar", "kanso-notch", "kanso-ui", "kanso-indexer")
     "apps\kanso-bench\Cargo.toml"     = @("kanso-core", "kanso-win32", "kanso-taskbar", "kanso-ui", "kanso-indexer")
 }
 
@@ -82,10 +83,12 @@ foreach ($cf in $cargoFiles) {
 $pureRustFiles = @(
     "crates\kanso-core\src\lib.rs",
     "crates\kanso-taskbar\src\lib.rs",
+    "crates\kanso-notch\src\lib.rs",
     "crates\kanso-ui\src\anim.rs",
     "crates\kanso-ui\src\layout.rs",
     "apps\kanso-daemon\src\interaction.rs",
     "apps\kanso-daemon\src\bar_view.rs",
+    "apps\kanso-daemon\src\notch_view.rs",
     "apps\kanso-daemon\src\studio_view.rs"
 )
 

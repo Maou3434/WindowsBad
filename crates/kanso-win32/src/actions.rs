@@ -84,6 +84,38 @@ pub fn open_task_view() {
     }
 }
 
+/// Toggles system media play/pause (`VK_MEDIA_PLAY_PAUSE`).
+pub fn media_play_pause() {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::send_single_vk(0xB3);
+    }
+}
+
+/// Skips to the next media track (`VK_MEDIA_NEXT_TRACK`).
+pub fn media_next() {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::send_single_vk(0xB0);
+    }
+}
+
+/// Skips to the previous media track (`VK_MEDIA_PREV_TRACK`).
+pub fn media_prev() {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::send_single_vk(0xB1);
+    }
+}
+
+/// Toggles master system volume mute (`VK_VOLUME_MUTE`).
+pub fn toggle_volume_mute() {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::send_single_vk(0xAD);
+    }
+}
+
 /// Opens Windows Quick Settings (`Win + A`).
 pub fn open_quick_settings() {
     #[cfg(target_os = "windows")]
@@ -236,6 +268,18 @@ mod win_imp {
                     dwExtraInfo: 0,
                 },
             },
+        }
+    }
+
+    pub fn send_single_vk(vk: u16) {
+        let inputs = [key_input(vk, 0), key_input(vk, KEYEVENTF_KEYUP)];
+        // SAFETY: Contiguous array of two initialized `INPUT` structs.
+        unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                size_of::<INPUT>() as i32,
+            );
         }
     }
 
