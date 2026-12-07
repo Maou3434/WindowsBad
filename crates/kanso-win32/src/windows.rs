@@ -175,6 +175,15 @@ pub fn init_com_apartment() {
     }
 }
 
+/// Initializes a multithreaded COM apartment (MTA) on the current background worker thread
+/// (safe to call once per thread; suited for WinRT workers without a Win32 message loop).
+pub fn init_com_mta() {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::init_com_mta();
+    }
+}
+
 /// Enumerates real visible, uncloaked, non-tool top-level windows currently open on the desktop,
 /// excluding any window belonging to `exclude_pid`.
 #[must_use]
@@ -292,7 +301,9 @@ mod win_imp {
         BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
         DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDIBits, GetObjectW, HBITMAP, SelectObject,
     };
-    use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    use windows_sys::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx,
+    };
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
         QueryFullProcessImageNameW,
@@ -316,6 +327,13 @@ mod win_imp {
         // SAFETY: One-time COM apartment init on the calling thread for `SHCreateItemFromParsingName` / `SHGetFileInfoW`.
         unsafe {
             let _ = CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED as u32);
+        }
+    }
+
+    pub fn init_com_mta() {
+        // SAFETY: One-time COM multithreaded apartment init for background WinRT workers without a message pump.
+        unsafe {
+            let _ = CoInitializeEx(null_mut(), COINIT_MULTITHREADED as u32);
         }
     }
 

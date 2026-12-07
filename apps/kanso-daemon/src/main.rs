@@ -38,7 +38,7 @@ use kanso_win32::{
     DesktopStripCapturer, ICON_EXPORT_SIZE, MediaCommand, MediaSessionPoller, MediaSnapshot,
     MonitorGeometry, SystemMetricsSnapshot, SystemTelemetrySampler, actions,
     discover_pinned_shortcuts, enumerate_taskbar_windows_excluding, extract_file_icon_rgba,
-    extract_window_icon_rgba, hotkeys, init_com_apartment, shell,
+    extract_window_icon_rgba, hotkeys, init_com_apartment, init_com_mta, shell,
 };
 use studio_view::{StudioTab, build_studio_tree};
 
@@ -703,7 +703,7 @@ fn spawn_media_worker(
     let _ = std::thread::Builder::new()
         .name("kanso-media-worker".to_owned())
         .spawn(move || {
-            init_com_apartment();
+            init_com_mta();
             let mut poller = MediaSessionPoller::new();
             let mut last_media = MediaTrackInfo::default();
 

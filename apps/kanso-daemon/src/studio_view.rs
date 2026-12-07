@@ -1191,7 +1191,6 @@ fn build_tab_body(
 /// Builds the complete declarative `UiNode` tree for the dedicated two-pane **Kanso Studio** window.
 #[allow(clippy::too_many_arguments)]
 #[must_use]
-#[allow(clippy::too_many_arguments)]
 pub fn build_studio_tree(
     tab: StudioTab,
     cfg: &ReplacementTaskbarConfig,
