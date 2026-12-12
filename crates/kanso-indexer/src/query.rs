@@ -10,7 +10,9 @@
 
 use crate::pool::SearchPool;
 use crate::signature::{filter_signatures_indices, query_char_mask, query_substring_mask};
-use crate::store::{FLAG_IS_DIR, FLAG_TOMBSTONE, FileIndex, ROOT_PARENT};
+use crate::store::{
+    FLAG_IS_DIR, FLAG_METADATA_STALE, FLAG_TOMBSTONE, FileIndex, MetadataProvider, ROOT_PARENT,
+};
 use memchr::memmem;
 use std::cmp::Reverse;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -337,6 +339,8 @@ pub struct SearchResult {
     pub size: u64,
     pub mtime_unix_secs: u32,
     pub is_dir: bool,
+    /// `true` if size/mtime was invalidated by a USN event and has not yet been refreshed.
+    pub metadata_stale: bool,
 }
 
 /// Summary and metrics returned by [`SearchSession::search`].
@@ -349,6 +353,9 @@ pub struct SearchReport {
     pub used_prefix_cache: bool,
     pub cancelled: bool,
     pub elapsed_us: u64,
+    /// Number of candidate entries skipped from metadata-dependent filters (`size:`/`dm:`)
+    /// because their metadata was marked [`FLAG_METADATA_STALE`].
+    pub stale_metadata_encountered: usize,
 }
 
 /// Stateful search session retaining a persistent [`SearchPool`] and incremental prefix cache.
@@ -393,6 +400,33 @@ impl SearchSession {
         self.has_cache = false;
         self.last_query.clear();
         self.last_matches.clear();
+    }
+
+    /// Executes a query against `index`, refreshing any stale metadata via `provider` first when
+    /// the query depends on `size:`, `dm:`, `SizeDesc`, or `ModifiedDesc`.
+    pub fn search_fresh(
+        &mut self,
+        index: &mut FileIndex,
+        raw_query: &str,
+        mode: SearchMode,
+        sort: SortOrder,
+        limit: usize,
+        generation: Option<(&AtomicU64, u64)>,
+        provider: &dyn MetadataProvider,
+    ) -> SearchReport {
+        if index.stale_metadata_count() > 0 {
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs().min(u32::MAX as u64) as u32);
+            let parsed = ParsedQuery::parse(raw_query, now_secs);
+            let needs_meta = parsed.size_filter.is_some()
+                || parsed.mtime_filter.is_some()
+                || matches!(sort, SortOrder::SizeDesc | SortOrder::ModifiedDesc);
+            if needs_meta {
+                let _ = index.refresh_stale_metadata(provider);
+            }
+        }
+        self.search(index, raw_query, mode, sort, limit, generation)
     }
 
     /// Executes a query against `index` and returns up to `limit` hydrated [`SearchResult`]s.
@@ -495,7 +529,7 @@ impl SearchSession {
             self.last_query = parsed.terms_lower[0].clone();
             self.last_matches = next_matches;
 
-            return finalize_report(index, scored, scanned, scanned, true, false, sort, limit, start);
+            return finalize_report(index, scored, scanned, scanned, true, false, 0, sort, limit, start);
         }
 
         // Build directory-first ancestor bitset if any `path:` filter is present.
@@ -514,6 +548,7 @@ impl SearchSession {
             hits: Vec<(u32, i32)>,
             sig_passed: usize,
             cancelled: bool,
+            stale_skipped: usize,
         }
 
         let chunks = self.pool.execute_chunks(index.len(), 32_768, |start_idx, end_idx| {
@@ -549,6 +584,7 @@ impl SearchSession {
 
             let mut hits = Vec::with_capacity(sig_passed.min(2048));
             let mut cancelled = false;
+            let mut stale_skipped = 0usize;
 
             for (iter_idx, &slot) in candidates.iter().enumerate() {
                 if (iter_idx & 4095) == 0 {
@@ -577,12 +613,21 @@ impl SearchSession {
                         continue;
                     }
                 }
+                let is_stale = (flags & FLAG_METADATA_STALE) != 0;
                 if let Some(sf) = parsed.size_filter {
+                    if is_stale {
+                        stale_skipped += 1;
+                        continue;
+                    }
                     if !eval_cmp_u64(index.sizes[idx], sf.cmp, sf.bytes) {
                         continue;
                     }
                 }
                 if let Some(mf) = parsed.mtime_filter {
+                    if is_stale {
+                        stale_skipped += 1;
+                        continue;
+                    }
                     if !eval_cmp_u64(u64::from(index.mtimes[idx]), mf.cmp, u64::from(mf.unix_secs))
                     {
                         continue;
@@ -656,16 +701,19 @@ impl SearchSession {
                 hits,
                 sig_passed,
                 cancelled,
+                stale_skipped,
             }
         });
 
         let mut total_sig_passed = 0usize;
+        let mut total_stale_skipped = 0usize;
         let mut any_cancelled = false;
         let total_hits: usize = chunks.iter().map(|c| c.hits.len()).sum();
         let mut merged = Vec::with_capacity(total_hits);
 
         for c in chunks {
             total_sig_passed += c.sig_passed;
+            total_stale_skipped += c.stale_skipped;
             any_cancelled |= c.cancelled;
             merged.extend(c.hits);
         }
@@ -688,6 +736,7 @@ impl SearchSession {
             total_sig_passed,
             false,
             any_cancelled,
+            total_stale_skipped,
             sort,
             limit,
             start,
@@ -717,6 +766,7 @@ fn finalize_report(
     sig_passed: usize,
     used_prefix_cache: bool,
     cancelled: bool,
+    stale_metadata_encountered: usize,
     sort: SortOrder,
     limit: usize,
     start: Instant,
@@ -751,7 +801,7 @@ fn finalize_report(
     let mut results = Vec::with_capacity(hits.len());
     let mut path_buf = String::with_capacity(128);
     for (slot, score) in hits {
-        index.resolve_path(slot, &mut path_buf);
+        let _ = index.resolve_path(slot, &mut path_buf);
         let idx = slot as usize;
         results.push(SearchResult {
             slot,
@@ -761,6 +811,7 @@ fn finalize_report(
             size: index.sizes[idx],
             mtime_unix_secs: index.mtimes[idx],
             is_dir: (index.flags[idx] & FLAG_IS_DIR) != 0,
+            metadata_stale: (index.flags[idx] & FLAG_METADATA_STALE) != 0,
         });
     }
 
@@ -772,6 +823,7 @@ fn finalize_report(
         used_prefix_cache,
         cancelled,
         elapsed_us: start.elapsed().as_micros() as u64,
+        stale_metadata_encountered,
     }
 }
 
@@ -837,8 +889,9 @@ fn build_ancestor_bitset(index: &FileIndex, path_terms_lower: &[String]) -> Vec<
             continue;
         }
         let mut cur = index.parents[slot];
-        let mut hops = 0;
-        while cur != ROOT_PARENT && (cur as usize) < index.len() && hops < 64 {
+        let mut hops = 0usize;
+        let max_hops = index.len();
+        while cur != ROOT_PARENT && (cur as usize) < index.len() && hops < max_hops {
             if bitset_get(&direct_match, cur as usize) {
                 bitset_set(&mut ancestor_match, slot);
                 break;

@@ -1,10 +1,19 @@
-//! Direct NTFS Master File Table (`$MFT`) raw reader, `FSCTL_ENUM_USN_DATA` fallback,
-//! and real-time `$UsnJrnl` (`FSCTL_READ_USN_JOURNAL`) change stream.
+//! Direct NTFS Master File Table (`$MFT`) scanning, `FSCTL_ENUM_USN_DATA` enumeration,
+//! and real-time `$UsnJrnl` (`FSCTL_READ_USN_JOURNAL`) change streaming.
 //!
-//! Pure binary parsers (`apply_usa_fixup`, `parse_data_runlist`, `parse_mft_record`)
-//! operate on byte slices and are unit-tested without Administrator privileges.
+//! Powered by open-source Rust NTFS/USN libraries:
+//! - [`ntfs_reader`] (Matteo Bernacchia, MIT/Apache-2.0): low-memory streaming raw `$MFT`
+//!   scanner (`MftScan`) with full boot-sector, runlist, fixup, and extension-record validation,
+//!   plus USN journal reading with `JournalIdMismatch` / wraparound detection.
+//! - [`usn_journal_rs`] (Fu Wang, MIT): safe `FSCTL_ENUM_USN_DATA` enumeration and read-only
+//!   `FSCTL_QUERY_USN_JOURNAL` metadata queries across NTFS and ReFS (`USN_RECORD_V2`/`V3`).
+//!
+//! Pure byte-level validation helpers (`apply_usa_fixup`, `parse_data_runlist_checked`,
+//! `parse_mft_record_checked`, `validate_mft_extent_buffer`) are also provided so truncated reads,
+//! malformed runlists, malformed `FILE` records, and fragmented extents can be deterministically
+//! unit-tested without Administrator privileges.
 
-use std::collections::HashMap;
+use thiserror::Error;
 
 pub const RECORD_FLAG_IS_DIR: u16 = 1 << 0;
 pub const RECORD_FLAG_HIDDEN: u16 = 1 << 1;
@@ -14,7 +23,7 @@ pub const RECORD_FLAG_REPARSE: u16 = 1 << 3;
 /// NTFS root directory MFT record index (`\`).
 pub const NTFS_ROOT_RECORD_ID: u64 = 5;
 
-/// NTFS `FILE_NAME` namespace values.
+/// NTFS `FILE_NAME` namespace value for DOS 8.3 short aliases.
 const NAMESPACE_DOS: u8 = 2;
 
 /// Local Windows volume metadata.
@@ -72,13 +81,172 @@ pub struct UsnChangeEvent {
     pub kind: UsnChangeKind,
 }
 
-/// Errors returned when querying or tailing the NTFS USN Journal.
+/// Which NTFS/Win32 backend produced a volume scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MftScanBackend {
+    /// Direct raw `$MFT` streaming via `ntfs-reader::MftScan`.
+    RawMftNtfsReader,
+    /// `FSCTL_ENUM_USN_DATA` via `usn-journal-rs`.
+    UsnEnum,
+    /// Raw `$MFT` failed and explicitly fell back to `FSCTL_ENUM_USN_DATA`.
+    RawMftFallbackToUsnEnum,
+}
+
+impl MftScanBackend {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RawMftNtfsReader => "raw-ntfs-mft-ntfs-reader",
+            Self::UsnEnum => "fsctl-enum-usn-data-usn-journal-rs",
+            Self::RawMftFallbackToUsnEnum => "raw-mft-fallback-fsctl-enum-usn-data",
+        }
+    }
+}
+
+/// Explicit completeness classification for volume scans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanCompleteness {
+    /// All expected extents/records were read and validated without truncation or skipped entries.
+    Complete,
+    /// Scan produced usable records, but some records were malformed, skipped, or fell back.
+    Partial,
+}
+
+/// Structured diagnostics describing how a volume scan executed and whether it is complete.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MftScanDiagnostics {
+    pub backend: MftScanBackend,
+    pub completeness: ScanCompleteness,
+    pub records_scanned: u64,
+    pub malformed_records: u64,
+    pub skipped_records: u64,
+    pub extents_processed: u64,
+    pub bytes_processed: u64,
+    pub fallback_reason: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+impl MftScanDiagnostics {
+    #[must_use]
+    pub const fn is_complete(&self) -> bool {
+        matches!(self.completeness, ScanCompleteness::Complete)
+    }
+}
+
+/// Output of a raw `$MFT` or `FSCTL_ENUM_USN_DATA` scan.
+///
+/// Captures both `start_checkpoint` (taken **before** scanning so concurrent filesystem changes
+/// are never missed during replay) and `end_checkpoint` (taken **after** scanning so journal
+/// wraparound or recreation during the scan is immediately observable).
+#[derive(Clone, Debug)]
+pub struct MftScanResult {
+    pub records: Vec<RawFileRecord>,
+    pub start_checkpoint: Option<UsnJournalCheckpoint>,
+    pub end_checkpoint: Option<UsnJournalCheckpoint>,
+    pub diagnostics: MftScanDiagnostics,
+}
+
+impl MftScanResult {
+    /// Returns the safest checkpoint for lossless USN replay (preferring the pre-scan checkpoint
+    /// so changes made while scanning are replayed rather than skipped).
+    #[must_use]
+    pub fn handoff_checkpoint(&self) -> Option<UsnJournalCheckpoint> {
+        self.start_checkpoint.or(self.end_checkpoint)
+    }
+
+    /// Returns `true` if the USN journal was deleted/recreated or wrapped past `start_checkpoint`
+    /// while the scan was in progress.
+    #[must_use]
+    pub fn journal_invalidated_during_scan(&self) -> bool {
+        match (self.start_checkpoint, self.end_checkpoint) {
+            (Some(start), Some(end)) => {
+                start.journal_id != end.journal_id || start.next_usn < end.first_usn
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Structured errors returned by raw `$MFT` / `FSCTL_ENUM_USN_DATA` scanning and record parsers.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum MftError {
+    #[error("access denied opening volume {drive}:\\ (Administrator privileges required)")]
+    AccessDenied { drive: char },
+    #[error("invalid volume geometry or boot sector on {drive}:\\: {details}")]
+    InvalidVolumeGeometry { drive: char, details: String },
+    #[error("malformed NTFS data runlist: {details}")]
+    MalformedRunlist { details: String },
+    #[error("truncated MFT read: expected {expected_bytes} bytes, got {actual_bytes}")]
+    TruncatedRead {
+        expected_bytes: usize,
+        actual_bytes: usize,
+    },
+    #[error("malformed MFT FILE record: {details}")]
+    MalformedRecord { details: String },
+    #[error("MFT allocation or limit exceeded ({size} bytes)")]
+    AllocationTooLarge { size: u64 },
+    #[error("unsupported platform: NTFS MFT scanning requires Windows")]
+    UnsupportedPlatform,
+    #[error("I/O error on {drive}:\\: {message}")]
+    Io { drive: char, message: String },
+}
+
+impl MftError {
+    /// Returns `true` if retrying or falling back to an alternate backend may recover.
+    #[must_use]
+    pub const fn is_recoverable(&self) -> bool {
+        matches!(
+            self,
+            Self::AccessDenied { .. }
+                | Self::TruncatedRead { .. }
+                | Self::Io { .. }
+                | Self::MalformedRunlist { .. }
+        )
+    }
+}
+
+/// Errors returned when querying or tailing the NTFS USN Journal.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum UsnPollError {
+    #[error("access denied reading USN journal (Administrator privileges required)")]
     AccessDenied,
+    #[error("USN journal is not active on this volume")]
     JournalNotActive,
+    #[error("USN journal wrapped past checkpoint (full rescan required)")]
     JournalWrapped,
+    #[error("USN journal ID changed (journal recreated; full rescan required)")]
+    JournalIdMismatch,
+    #[error("USN journal is currently being deleted")]
+    JournalDeleteInProgress,
+    #[error("malformed USN journal record: {0}")]
+    InvalidRecord(String),
+    #[error("USN journal I/O error: {0}")]
     Io(String),
+}
+
+impl UsnPollError {
+    /// Returns `true` when incremental replay can no longer be trusted and a full rescan is required.
+    #[must_use]
+    pub const fn requires_full_rescan(&self) -> bool {
+        matches!(
+            self,
+            Self::JournalWrapped
+                | Self::JournalIdMismatch
+                | Self::JournalNotActive
+                | Self::JournalDeleteInProgress
+        )
+    }
+}
+
+/// Outcome of parsing a single raw NTFS `FILE` record buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MftRecordParseOutcome {
+    /// Record is live and base; zero or more hard-link entries were emitted.
+    Parsed { emitted: usize },
+    /// Record is unused/freed (bit 0 clear) and intentionally skipped.
+    Unused,
+    /// Record is an extension record (`base_ref != 0`) handled via its base record.
+    ExtensionRecord,
 }
 
 /// Converts a Windows `FILETIME` (100-ns intervals since 1601-01-01) to Unix seconds (`u32`).
@@ -94,23 +262,40 @@ pub fn ntfs_filetime_to_unix_secs(filetime_100ns: u64) -> u32 {
 /// Applies the NTFS Update Sequence Array (USA) fixup in-place on a single MFT record buffer.
 ///
 /// Restores the last 2 bytes of each sector overwritten with the sequence check word.
-pub fn apply_usa_fixup(record: &mut [u8], sector_size: usize) -> Result<(), &'static str> {
-    if record.len() < 48 || sector_size < 64 {
-        return Err("mft record or sector size too small");
+pub fn apply_usa_fixup(record: &mut [u8], sector_size: usize) -> Result<(), MftError> {
+    if record.len() < 48 || sector_size < 64 || !sector_size.is_power_of_two() {
+        return Err(MftError::MalformedRecord {
+            details: "mft record or sector size invalid".to_owned(),
+        });
     }
     if &record[0..4] != b"FILE" {
-        return Err("missing FILE signature");
+        return Err(MftError::MalformedRecord {
+            details: "missing FILE signature".to_owned(),
+        });
     }
 
     let usa_offset = u16::from_le_bytes([record[4], record[5]]) as usize;
     let usa_count = u16::from_le_bytes([record[6], record[7]]) as usize;
 
     if usa_count < 2 || usa_offset < 42 {
-        return Err("invalid USA header");
+        return Err(MftError::MalformedRecord {
+            details: "invalid USA header".to_owned(),
+        });
     }
-    let usa_end = usa_offset.saturating_add(usa_count * 2);
+    let Some(usa_bytes) = usa_count.checked_mul(2) else {
+        return Err(MftError::MalformedRecord {
+            details: "USA byte length overflow".to_owned(),
+        });
+    };
+    let Some(usa_end) = usa_offset.checked_add(usa_bytes) else {
+        return Err(MftError::MalformedRecord {
+            details: "USA offset overflow".to_owned(),
+        });
+    };
     if usa_end > record.len() {
-        return Err("USA array exceeds record length");
+        return Err(MftError::MalformedRecord {
+            details: "USA array exceeds record length".to_owned(),
+        });
     }
 
     let usn = [record[usa_offset], record[usa_offset + 1]];
@@ -118,13 +303,21 @@ pub fn apply_usa_fixup(record: &mut [u8], sector_size: usize) -> Result<(), &'st
     let mut array_idx = usa_offset + 2;
 
     for sector_idx in 1..=num_sectors {
-        let tail_offset = sector_idx * sector_size;
+        let Some(tail_offset) = sector_idx.checked_mul(sector_size) else {
+            return Err(MftError::MalformedRecord {
+                details: "sector tail offset overflow".to_owned(),
+            });
+        };
         if tail_offset < 2 || tail_offset > record.len() {
-            return Err("sector tail outside record");
+            return Err(MftError::MalformedRecord {
+                details: "sector tail outside record".to_owned(),
+            });
         }
         let pos = tail_offset - 2;
         if record[pos] != usn[0] || record[pos + 1] != usn[1] {
-            return Err("USA sequence number mismatch");
+            return Err(MftError::MalformedRecord {
+                details: "USA sequence number mismatch".to_owned(),
+            });
         }
         record[pos] = record[array_idx];
         record[pos + 1] = record[array_idx + 1];
@@ -134,29 +327,67 @@ pub fn apply_usa_fixup(record: &mut [u8], sector_size: usize) -> Result<(), &'st
     Ok(())
 }
 
-/// Decodes an NTFS non-resident `$DATA` runlist into `(absolute_lcn, cluster_count)` extents.
+/// Strictly decodes an NTFS non-resident `$DATA` runlist into `(absolute_lcn, cluster_count)` extents.
 ///
-/// Sparse runs (`offset_len == 0`) are skipped as they have no physical LCN.
+/// Rejects truncated runs, invalid header field sizes, negative LCN underflow, zero-length runs,
+/// and missing NUL terminators.
+pub fn parse_data_runlist_checked(runlist: &[u8]) -> Result<Vec<(i64, u64)>, MftError> {
+    let (extents, err) = decode_data_runlist_inner(runlist);
+    if let Some(e) = err {
+        Err(e)
+    } else {
+        Ok(extents)
+    }
+}
+
+/// Decodes an NTFS non-resident `$DATA` runlist, returning any valid prefix extents decoded before
+/// termination or truncation. Prefer [`parse_data_runlist_checked`] for strict validation.
 #[must_use]
 pub fn parse_data_runlist(runlist: &[u8]) -> Vec<(i64, u64)> {
+    decode_data_runlist_inner(runlist).0
+}
+
+fn decode_data_runlist_inner(runlist: &[u8]) -> (Vec<(i64, u64)>, Option<MftError>) {
     let mut extents = Vec::new();
     let mut idx = 0usize;
     let mut current_lcn: i64 = 0;
+    let mut saw_terminator = false;
 
     while idx < runlist.len() {
         let header = runlist[idx];
         idx += 1;
         if header == 0 {
+            saw_terminator = true;
             break;
         }
         let len_bytes = (header & 0x0F) as usize;
         let off_bytes = ((header >> 4) & 0x0F) as usize;
 
         if len_bytes == 0 || len_bytes > 8 || off_bytes > 8 {
-            break;
+            return (
+                extents,
+                Some(MftError::MalformedRunlist {
+                    details: format!(
+                        "invalid runlist field widths len={len_bytes}, off={off_bytes}"
+                    ),
+                }),
+            );
         }
-        if idx + len_bytes + off_bytes > runlist.len() {
-            break;
+        let Some(need) = len_bytes.checked_add(off_bytes) else {
+            return (
+                extents,
+                Some(MftError::MalformedRunlist {
+                    details: "runlist entry size overflow".to_owned(),
+                }),
+            );
+        };
+        if idx.checked_add(need).is_none_or(|end| end > runlist.len()) {
+            return (
+                extents,
+                Some(MftError::MalformedRunlist {
+                    details: "truncated runlist entry".to_owned(),
+                }),
+            );
         }
 
         let mut cluster_count = 0u64;
@@ -164,6 +395,14 @@ pub fn parse_data_runlist(runlist: &[u8]) -> Vec<(i64, u64)> {
             cluster_count |= u64::from(runlist[idx + b]) << (b * 8);
         }
         idx += len_bytes;
+        if cluster_count == 0 {
+            return (
+                extents,
+                Some(MftError::MalformedRunlist {
+                    details: "zero-length data run".to_owned(),
+                }),
+            );
+        }
 
         if off_bytes == 0 {
             // Sparse run: no physical LCN.
@@ -174,20 +413,42 @@ pub fn parse_data_runlist(runlist: &[u8]) -> Vec<(i64, u64)> {
         for b in 0..off_bytes {
             rel_lcn |= i64::from(runlist[idx + b]) << (b * 8);
         }
-        // Sign-extend negative relative LCN offsets.
         let sign_bit = 1i64 << (off_bytes * 8 - 1);
         if (rel_lcn & sign_bit) != 0 && off_bytes < 8 {
             rel_lcn |= !((1i64 << (off_bytes * 8)) - 1);
         }
         idx += off_bytes;
 
-        current_lcn = current_lcn.saturating_add(rel_lcn);
-        if current_lcn >= 0 && cluster_count > 0 {
-            extents.push((current_lcn, cluster_count));
+        let Some(next_lcn) = current_lcn.checked_add(rel_lcn) else {
+            return (
+                extents,
+                Some(MftError::MalformedRunlist {
+                    details: "LCN arithmetic overflow".to_owned(),
+                }),
+            );
+        };
+        current_lcn = next_lcn;
+        if current_lcn < 0 {
+            return (
+                extents,
+                Some(MftError::MalformedRunlist {
+                    details: format!("negative absolute LCN {current_lcn}"),
+                }),
+            );
         }
+        extents.push((current_lcn, cluster_count));
     }
 
-    extents
+    if !saw_terminator {
+        return (
+            extents,
+            Some(MftError::MalformedRunlist {
+                details: "unterminated data runlist".to_owned(),
+            }),
+        );
+    }
+
+    (extents, None)
 }
 
 #[inline]
@@ -226,45 +487,52 @@ struct CandidateName {
     fallback_flags: u32,
 }
 
-/// Parses a single raw NTFS MFT record into zero or more [`RawFileRecord`]s (preserving hard links).
-///
-/// Mutates `record` in-place to apply the USA fixup array with zero temporary allocations.
-pub fn parse_mft_record(
+/// Strictly parses a single raw NTFS MFT `FILE` record buffer, distinguishing unused/extension
+/// records from malformed records (`Err(MftError::MalformedRecord)`).
+pub fn parse_mft_record_checked(
     record: &mut [u8],
     record_index: u64,
     sector_size: usize,
     out: &mut Vec<RawFileRecord>,
-) {
-    if record.len() < 48 || &record[0..4] != b"FILE" {
-        return;
+) -> Result<MftRecordParseOutcome, MftError> {
+    if record.len() < 48 {
+        return Err(MftError::MalformedRecord {
+            details: "record buffer shorter than 48-byte FILE header".to_owned(),
+        });
+    }
+    if &record[0..4] != b"FILE" {
+        return Err(MftError::MalformedRecord {
+            details: "missing FILE magic".to_owned(),
+        });
     }
 
     let mft_flags = u16::from_le_bytes([record[22], record[23]]);
-    // Bit 0 = IN_USE; skip deleted / free records immediately before USA fixup.
     if (mft_flags & 0x0001) == 0 {
-        return;
+        return Ok(MftRecordParseOutcome::Unused);
     }
     let is_dir = (mft_flags & 0x0002) != 0;
 
-    // Base MFT file reference at bytes 32..40: non-zero means this is an extension record.
     let base_ref = u64::from_le_bytes([
         record[32], record[33], record[34], record[35], record[36], record[37], record[38],
         record[39],
     ]) & 0x0000_FFFF_FFFF_FFFF;
     if base_ref != 0 {
-        return;
+        return Ok(MftRecordParseOutcome::ExtensionRecord);
     }
 
-    if apply_usa_fixup(record, sector_size).is_err() {
-        return;
-    }
+    apply_usa_fixup(record, sector_size)?;
 
     let first_attr = u16::from_le_bytes([record[20], record[21]]) as usize;
     let bytes_in_use = u32::from_le_bytes([record[24], record[25], record[26], record[27]]) as usize;
-    let limit = bytes_in_use.min(record.len());
-    if first_attr >= limit {
-        return;
+    if bytes_in_use > record.len() || first_attr < 48 || first_attr >= bytes_in_use {
+        return Err(MftError::MalformedRecord {
+            details: format!(
+                "invalid attribute bounds first_attr={first_attr}, bytes_in_use={bytes_in_use}, len={}",
+                record.len()
+            ),
+        });
     }
+    let limit = bytes_in_use;
 
     let mut std_mtime: Option<u32> = None;
     let mut std_dos_flags: Option<u32> = None;
@@ -272,11 +540,18 @@ pub fn parse_mft_record(
     let mut candidates: Vec<CandidateName> = Vec::with_capacity(2);
 
     let mut off = first_attr;
-    while off + 16 <= limit {
+    let mut saw_end_marker = false;
+    while off + 4 <= limit {
         let attr_type =
             u32::from_le_bytes([record[off], record[off + 1], record[off + 2], record[off + 3]]);
         if attr_type == 0xFFFF_FFFF {
+            saw_end_marker = true;
             break;
+        }
+        if off + 16 > limit {
+            return Err(MftError::MalformedRecord {
+                details: "truncated attribute header".to_owned(),
+            });
         }
         let attr_len = u32::from_le_bytes([
             record[off + 4],
@@ -284,8 +559,10 @@ pub fn parse_mft_record(
             record[off + 6],
             record[off + 7],
         ]) as usize;
-        if attr_len < 16 || off + attr_len > limit {
-            break;
+        if attr_len < 16 || off.checked_add(attr_len).is_none_or(|end| end > limit) {
+            return Err(MftError::MalformedRecord {
+                details: format!("invalid attribute length {attr_len} at offset {off}"),
+            });
         }
 
         let non_resident = record[off + 8];
@@ -301,12 +578,26 @@ pub fn parse_mft_record(
                     record[off + 19],
                 ]) as usize;
                 let val_off = u16::from_le_bytes([record[off + 20], record[off + 21]]) as usize;
-                if val_len >= 36 && off + val_off + 36 <= limit {
-                    let c = &record[off + val_off..off + val_off + val_len];
-                    let mtime_raw = u64::from_le_bytes(c[8..16].try_into().unwrap_or([0; 8]));
-                    let dos_flags = u32::from_le_bytes(c[32..36].try_into().unwrap_or([0; 4]));
-                    std_mtime = Some(ntfs_filetime_to_unix_secs(mtime_raw));
-                    std_dos_flags = Some(dos_flags);
+                let base = off + val_off;
+                if val_len >= 36 && base + 36 <= off + attr_len {
+                    let mtime_ft = u64::from_le_bytes([
+                        record[base + 8],
+                        record[base + 9],
+                        record[base + 10],
+                        record[base + 11],
+                        record[base + 12],
+                        record[base + 13],
+                        record[base + 14],
+                        record[base + 15],
+                    ]);
+                    let dos = u32::from_le_bytes([
+                        record[base + 32],
+                        record[base + 33],
+                        record[base + 34],
+                        record[base + 35],
+                    ]);
+                    std_mtime = Some(ntfs_filetime_to_unix_secs(mtime_ft));
+                    std_dos_flags = Some(dos);
                 }
             }
             // $FILE_NAME (always resident)
@@ -318,24 +609,58 @@ pub fn parse_mft_record(
                     record[off + 19],
                 ]) as usize;
                 let val_off = u16::from_le_bytes([record[off + 20], record[off + 21]]) as usize;
-                if val_len >= 66 && off + val_off + val_len <= limit {
-                    let c = &record[off + val_off..off + val_off + val_len];
-                    let parent_raw = u64::from_le_bytes(c[0..8].try_into().unwrap_or([0; 8]));
-                    let parent_id = parent_raw & 0x0000_FFFF_FFFF_FFFF;
-                    let fn_mtime_raw = u64::from_le_bytes(c[16..24].try_into().unwrap_or([0; 8]));
-                    let fn_real_size = u64::from_le_bytes(c[48..56].try_into().unwrap_or([0; 8]));
-                    let fn_flags = u32::from_le_bytes(c[56..60].try_into().unwrap_or([0; 4]));
-                    let name_chars = c[64] as usize;
-                    let namespace = c[65];
-                    let name_end = 66 + name_chars * 2;
-                    if name_chars > 0 && name_end <= c.len() {
-                        if let Some(name) = utf16le_to_string(&c[66..name_end]) {
+                let base = off + val_off;
+                if val_len >= 66 && base + 66 <= off + attr_len {
+                    let parent_ref = u64::from_le_bytes([
+                        record[base],
+                        record[base + 1],
+                        record[base + 2],
+                        record[base + 3],
+                        record[base + 4],
+                        record[base + 5],
+                        record[base + 6],
+                        record[base + 7],
+                    ]) & 0x0000_FFFF_FFFF_FFFF;
+                    let fn_mtime_ft = u64::from_le_bytes([
+                        record[base + 16],
+                        record[base + 17],
+                        record[base + 18],
+                        record[base + 19],
+                        record[base + 20],
+                        record[base + 21],
+                        record[base + 22],
+                        record[base + 23],
+                    ]);
+                    let fn_size = u64::from_le_bytes([
+                        record[base + 48],
+                        record[base + 49],
+                        record[base + 50],
+                        record[base + 51],
+                        record[base + 52],
+                        record[base + 53],
+                        record[base + 54],
+                        record[base + 55],
+                    ]);
+                    let fn_flags = u32::from_le_bytes([
+                        record[base + 56],
+                        record[base + 57],
+                        record[base + 58],
+                        record[base + 59],
+                    ]);
+                    let name_chars = record[base + 64] as usize;
+                    let namespace = record[base + 65];
+                    let name_byte_len = name_chars * 2;
+                    let name_start = base + 66;
+                    if name_chars > 0 && name_start + name_byte_len <= base + val_len {
+                        if let Some(name) =
+                            utf16le_to_string(&record[name_start..name_start + name_byte_len])
+                        {
                             candidates.push(CandidateName {
-                                parent_id,
+                                parent_id: parent_ref,
                                 namespace,
                                 name,
-                                fallback_mtime: ntfs_filetime_to_unix_secs(fn_mtime_raw),
-                                fallback_size: fn_real_size,
+                                fallback_mtime: ntfs_filetime_to_unix_secs(fn_mtime_ft),
+                                fallback_size: fn_size,
                                 fallback_flags: fn_flags,
                             });
                         }
@@ -343,7 +668,7 @@ pub fn parse_mft_record(
                 }
             }
             // Default unnamed $DATA stream
-            0x80 if attr_name_len == 0 && data_size.is_none() => {
+            0x80 if attr_name_len == 0 => {
                 if non_resident == 0 && attr_len >= 24 {
                     let val_len = u32::from_le_bytes([
                         record[off + 16],
@@ -372,119 +697,148 @@ pub fn parse_mft_record(
         off += attr_len;
     }
 
+    if !saw_end_marker {
+        return Err(MftError::MalformedRecord {
+            details: "missing 0xFFFFFFFF attribute terminator".to_owned(),
+        });
+    }
+
     if candidates.is_empty() {
-        return;
+        return Ok(MftRecordParseOutcome::Parsed { emitted: 0 });
     }
 
-    // Deduplicate DOS 8.3 short names when a Win32/POSIX long name exists under the same parent,
-    // while keeping genuine hard links (multiple distinct parents or non-DOS names).
-    let mut best_per_parent: HashMap<u64, Vec<usize>> = HashMap::new();
-    for (idx, cand) in candidates.iter().enumerate() {
-        best_per_parent.entry(cand.parent_id).or_default().push(idx);
+    let has_non_dos = candidates.iter().any(|c| c.namespace != NAMESPACE_DOS);
+    let mut emitted = 0usize;
+    for cand in candidates {
+        if has_non_dos && cand.namespace == NAMESPACE_DOS {
+            continue;
+        }
+        let dos = std_dos_flags.unwrap_or(cand.fallback_flags);
+        let size = if is_dir {
+            0
+        } else {
+            data_size.unwrap_or(cand.fallback_size)
+        };
+        let mtime = std_mtime.unwrap_or(cand.fallback_mtime);
+        out.push(RawFileRecord {
+            file_id: record_index,
+            parent_id: cand.parent_id,
+            name: cand.name,
+            size,
+            mtime_unix_secs: mtime,
+            flags: dos_attrs_to_record_flags(dos, is_dir),
+        });
+        emitted += 1;
     }
 
-    for (_parent_id, idxs) in best_per_parent {
-        let has_non_dos = idxs
-            .iter()
-            .any(|&i| candidates[i].namespace != NAMESPACE_DOS);
-        for idx in idxs {
-            let cand = &candidates[idx];
-            if has_non_dos && cand.namespace == NAMESPACE_DOS {
-                continue;
-            }
-            // Skip NTFS internal metafiles ($MFT, $LogFile, $Bitmap, etc.) at root except root itself,
-            // matching Everything's default clean view.
-            if cand.parent_id == NTFS_ROOT_RECORD_ID
-                && record_index < 24
-                && cand.name.starts_with('$')
-            {
-                continue;
-            }
-            let size = if is_dir {
-                0
-            } else {
-                data_size.unwrap_or(cand.fallback_size)
-            };
-            let mtime = std_mtime.unwrap_or(cand.fallback_mtime);
-            let dos_flags = std_dos_flags.unwrap_or(cand.fallback_flags);
-            out.push(RawFileRecord {
-                file_id: record_index,
-                parent_id: cand.parent_id,
-                name: cand.name.clone(),
-                size,
-                mtime_unix_secs: mtime,
-                flags: dos_attrs_to_record_flags(dos_flags, is_dir),
+    Ok(MftRecordParseOutcome::Parsed { emitted })
+}
+
+/// Parses a single raw NTFS MFT record into zero or more [`RawFileRecord`]s (preserving hard links).
+///
+/// Convenience wrapper around [`parse_mft_record_checked`] for callers that do not need per-record
+/// error details.
+pub fn parse_mft_record(
+    record: &mut [u8],
+    record_index: u64,
+    sector_size: usize,
+    out: &mut Vec<RawFileRecord>,
+) {
+    let _ = parse_mft_record_checked(record, record_index, sector_size, out);
+}
+
+/// Validates and parses a sequence of raw MFT extent buffers (e.g. from fragmented extents),
+/// reporting truncated reads, malformed records, and completeness explicitly.
+pub fn scan_mft_extent_buffers(
+    extents: &mut [&mut [u8]],
+    expected_bytes_per_extent: &[usize],
+    record_size: usize,
+    sector_size: usize,
+) -> Result<MftScanResult, MftError> {
+    if record_size < 512 || !record_size.is_power_of_two() || sector_size < 64 {
+        return Err(MftError::InvalidVolumeGeometry {
+            drive: '?',
+            details: format!("invalid record_size={record_size} or sector_size={sector_size}"),
+        });
+    }
+    if extents.len() != expected_bytes_per_extent.len() {
+        return Err(MftError::InvalidVolumeGeometry {
+            drive: '?',
+            details: "extent buffer count mismatch".to_owned(),
+        });
+    }
+
+    let mut records = Vec::new();
+    let mut records_scanned = 0u64;
+    let mut malformed_records = 0u64;
+    let mut skipped_records = 0u64;
+    let mut bytes_processed = 0u64;
+    let mut warnings = Vec::new();
+    let mut record_index = 0u64;
+
+    for (extent_idx, (buf, &expected)) in extents
+        .iter_mut()
+        .zip(expected_bytes_per_extent.iter())
+        .enumerate()
+    {
+        if buf.len() < expected {
+            return Err(MftError::TruncatedRead {
+                expected_bytes: expected,
+                actual_bytes: buf.len(),
             });
         }
-    }
-}
-
-/// Extracts physical `$DATA` extents `(absolute_lcn, cluster_count)` and total `$MFT` byte length
-/// from MFT Record 0 (after USA fixup). Returns `None` if Record 0 uses an external `$ATTRIBUTE_LIST`.
-#[must_use]
-pub fn parse_mft_record0_extents(
-    record0: &mut [u8],
-    sector_size: usize,
-) -> Option<(Vec<(i64, u64)>, u64)> {
-    if apply_usa_fixup(record0, sector_size).is_err() {
-        return None;
-    }
-    let first_attr = u16::from_le_bytes([record0[20], record0[21]]) as usize;
-    let bytes_in_use =
-        u32::from_le_bytes([record0[24], record0[25], record0[26], record0[27]]) as usize;
-    let limit = bytes_in_use.min(record0.len());
-    let mut off = first_attr;
-    let mut has_attr_list = false;
-    let mut found: Option<(Vec<(i64, u64)>, u64)> = None;
-
-    while off + 16 <= limit {
-        let attr_type = u32::from_le_bytes([
-            record0[off],
-            record0[off + 1],
-            record0[off + 2],
-            record0[off + 3],
-        ]);
-        if attr_type == 0xFFFF_FFFF {
-            break;
+        if buf.len() % record_size != 0 {
+            warnings.push(format!(
+                "extent {extent_idx} length {} not aligned to record size {record_size}",
+                buf.len()
+            ));
         }
-        let attr_len = u32::from_le_bytes([
-            record0[off + 4],
-            record0[off + 5],
-            record0[off + 6],
-            record0[off + 7],
-        ]) as usize;
-        if attr_len < 16 || off + attr_len > limit {
-            break;
-        }
-        if attr_type == 0x20 {
-            has_attr_list = true;
-        } else if attr_type == 0x80 && record0[off + 8] != 0 && record0[off + 9] == 0 && attr_len >= 64
-        {
-            let runlist_off = u16::from_le_bytes([record0[off + 32], record0[off + 33]]) as usize;
-            let real_size = u64::from_le_bytes([
-                record0[off + 48],
-                record0[off + 49],
-                record0[off + 50],
-                record0[off + 51],
-                record0[off + 52],
-                record0[off + 53],
-                record0[off + 54],
-                record0[off + 55],
-            ]);
-            if runlist_off < attr_len {
-                let extents = parse_data_runlist(&record0[off + runlist_off..off + attr_len]);
-                if !extents.is_empty() {
-                    found = Some((extents, real_size));
+        let usable = (buf.len() / record_size) * record_size;
+        bytes_processed += usable as u64;
+
+        for rec_buf in buf[..usable].chunks_exact_mut(record_size) {
+            records_scanned += 1;
+            match parse_mft_record_checked(rec_buf, record_index, sector_size, &mut records) {
+                Ok(MftRecordParseOutcome::Parsed { .. }) => {}
+                Ok(MftRecordParseOutcome::Unused | MftRecordParseOutcome::ExtensionRecord) => {
+                    skipped_records += 1;
+                }
+                Err(e) => {
+                    malformed_records += 1;
+                    if warnings.len() < 16 {
+                        warnings.push(format!("record {record_index}: {e}"));
+                    }
                 }
             }
+            record_index += 1;
         }
-        off += attr_len;
     }
 
-    if has_attr_list { None } else { found }
+    let completeness = if malformed_records == 0 && warnings.is_empty() {
+        ScanCompleteness::Complete
+    } else {
+        ScanCompleteness::Partial
+    };
+
+    Ok(MftScanResult {
+        records,
+        start_checkpoint: None,
+        end_checkpoint: None,
+        diagnostics: MftScanDiagnostics {
+            backend: MftScanBackend::RawMftNtfsReader,
+            completeness,
+            records_scanned,
+            malformed_records,
+            skipped_records,
+            extents_processed: extents.len() as u64,
+            bytes_processed,
+            fallback_reason: None,
+            warnings,
+        },
+    })
 }
 
-/// Enumerates mounted Windows filesystem volumes (e.g. `C:\`, `D:\`).
+/// Enumerates all mounted local Windows drives (C:\, D:\, ...) with filesystem and fixed-disk flags.
 #[must_use]
 pub fn enumerate_local_volumes() -> Vec<VolumeInfo> {
     #[cfg(target_os = "windows")]
@@ -497,7 +851,8 @@ pub fn enumerate_local_volumes() -> Vec<VolumeInfo> {
     }
 }
 
-/// Queries the active NTFS USN Journal metadata for `drive_letter`.
+/// Queries the active USN Journal checkpoint (`journal_id`, `first_usn`, `next_usn`) for `drive_letter`
+/// via `usn-journal-rs` (strictly read-only; never creates or modifies the journal).
 pub fn query_usn_journal(drive_letter: char) -> Result<UsnJournalCheckpoint, UsnPollError> {
     #[cfg(target_os = "windows")]
     {
@@ -506,31 +861,40 @@ pub fn query_usn_journal(drive_letter: char) -> Result<UsnJournalCheckpoint, Usn
     #[cfg(not(target_os = "windows"))]
     {
         let _ = drive_letter;
-        Err(UsnPollError::Io("not supported on this OS".to_owned()))
+        Err(UsnPollError::Io("NTFS USN journal requires Windows".to_owned()))
     }
 }
 
-/// Scans an entire NTFS volume by streaming raw `$MFT` extents in parallel (requires elevation).
+/// Scans an entire NTFS volume via streaming raw `$MFT` (`ntfs-reader::MftScan`), capturing a
+/// pre-scan USN checkpoint for lossless handoff and returning structured completeness diagnostics.
 ///
-/// Automatically falls back to [`scan_volume_usn_enum`] if `$MFT` uses an external `$ATTRIBUTE_LIST`.
-pub fn scan_volume_raw_mft(
+/// If `allow_fallback` is `true` and raw `$MFT` fails with a recoverable error (e.g. non-standard
+/// geometry or layout), falls back to `FSCTL_ENUM_USN_DATA` (`usn-journal-rs`) and explicitly marks
+/// `diagnostics.backend = MftScanBackend::RawMftFallbackToUsnEnum` with `fallback_reason`.
+pub fn scan_volume_raw_mft_with_diagnostics(
     drive_letter: char,
-) -> Result<(Vec<RawFileRecord>, Option<UsnJournalCheckpoint>), String> {
+    allow_fallback: bool,
+) -> Result<MftScanResult, MftError> {
     #[cfg(target_os = "windows")]
     {
-        win_imp::scan_volume_raw_mft(drive_letter)
+        win_imp::scan_volume_raw_mft_with_diagnostics(drive_letter, allow_fallback)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = drive_letter;
-        Err("raw MFT scanning requires Windows".to_owned())
+        let _ = (drive_letter, allow_fallback);
+        Err(MftError::UnsupportedPlatform)
     }
 }
 
-/// Scans an NTFS volume using `FSCTL_ENUM_USN_DATA` (requires elevation).
-pub fn scan_volume_usn_enum(
-    drive_letter: char,
-) -> Result<(Vec<RawFileRecord>, Option<UsnJournalCheckpoint>), String> {
+/// Scans an entire NTFS volume via `ntfs-reader::MftScan` (with explicit fallback diagnostics).
+pub fn scan_volume_raw_mft(drive_letter: char) -> Result<MftScanResult, MftError> {
+    scan_volume_raw_mft_with_diagnostics(drive_letter, true)
+}
+
+/// Enumerates all live file/directory entries on `drive_letter` using `FSCTL_ENUM_USN_DATA` via
+/// `usn-journal-rs` (requires Administrator privileges), with pre-scan/post-scan USN checkpoints
+/// and structured completeness diagnostics.
+pub fn scan_volume_usn_enum(drive_letter: char) -> Result<MftScanResult, MftError> {
     #[cfg(target_os = "windows")]
     {
         win_imp::scan_volume_usn_enum(drive_letter)
@@ -538,114 +902,89 @@ pub fn scan_volume_usn_enum(
     #[cfg(not(target_os = "windows"))]
     {
         let _ = drive_letter;
-        Err("USN enumeration requires Windows".to_owned())
+        Err(MftError::UnsupportedPlatform)
     }
 }
 
-/// Reads incremental USN change records since `checkpoint.next_usn` and advances `checkpoint.next_usn`.
-pub fn poll_usn_journal(
+/// Polls incremental `$UsnJrnl` change events since `checkpoint` via `ntfs-reader::Journal`.
+///
+/// Validates `checkpoint.journal_id` against the live volume (`UsnPollError::JournalIdMismatch`)
+/// and detects journal wraparound (`UsnPollError::JournalWrapped`).
+///
+/// Note: Returns `(events, next_usn)` without prematurely mutating `checkpoint` — callers should
+/// advance `checkpoint.next_usn = next_usn` only **after** committing the events to the index.
+pub fn poll_usn_journal_lossless(
     drive_letter: char,
-    checkpoint: &mut UsnJournalCheckpoint,
-    timeout_ms: u64,
-) -> Result<Vec<UsnChangeEvent>, UsnPollError> {
+    checkpoint: &UsnJournalCheckpoint,
+) -> Result<(Vec<UsnChangeEvent>, i64), UsnPollError> {
     #[cfg(target_os = "windows")]
     {
-        win_imp::poll_usn_journal(drive_letter, checkpoint, timeout_ms)
+        win_imp::poll_usn_journal_lossless(drive_letter, checkpoint)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (drive_letter, checkpoint, timeout_ms);
-        Err(UsnPollError::Io("USN journal requires Windows".to_owned()))
+        let _ = (drive_letter, checkpoint);
+        Err(UsnPollError::Io("NTFS USN journal requires Windows".to_owned()))
     }
+}
+
+/// Convenience wrapper that polls incremental `$UsnJrnl` events and updates `checkpoint.next_usn`.
+///
+/// Note: `timeout_ms` is preserved for API compatibility; `ntfs-reader::Journal` reads
+/// synchronously until caught up without blocking indefinitely.
+pub fn poll_usn_journal(
+    drive_letter: char,
+    checkpoint: &mut UsnJournalCheckpoint,
+    _timeout_ms: u64,
+) -> Result<Vec<UsnChangeEvent>, UsnPollError> {
+    let (events, next_usn) = poll_usn_journal_lossless(drive_letter, checkpoint)?;
+    if next_usn > checkpoint.next_usn {
+        checkpoint.next_usn = next_usn;
+    }
+    Ok(events)
 }
 
 #[cfg(target_os = "windows")]
 mod win_imp {
     use super::*;
-    use std::ffi::OsString;
-    use std::mem::{MaybeUninit, size_of};
-    use std::os::windows::ffi::OsStringExt;
+    use ntfs_reader::{
+        HistorySize, Journal, JournalOptions, JournalPosition, MftScan, NextUsn, NtfsReaderError,
+        Reason, Volume as NtfsVolume,
+    };
+    use std::num::NonZeroUsize;
     use std::ptr;
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, ERROR_JOURNAL_ENTRY_DELETED,
-        ERROR_JOURNAL_NOT_ACTIVE, GENERIC_READ, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
-    };
+    use usn_journal_rs::mft::MftIterOptions;
+    use usn_journal_rs::volume::Volume as UsnVolume;
+    use usn_journal_rs::{Usn, UsnError};
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_BEGIN, FILE_FLAG_SEQUENTIAL_SCAN,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW,
-        GetLogicalDriveStringsW, GetVolumeInformationW, OPEN_EXISTING, ReadFile, SetFilePointerEx,
+        GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
     };
-    use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::Ioctl::{
-        FSCTL_ENUM_USN_DATA, FSCTL_GET_NTFS_VOLUME_DATA, FSCTL_QUERY_USN_JOURNAL,
-        FSCTL_READ_USN_JOURNAL, MFT_ENUM_DATA_V0, NTFS_VOLUME_DATA_BUFFER, READ_USN_JOURNAL_DATA_V0,
-        USN_JOURNAL_DATA_V0, USN_REASON_BASIC_INFO_CHANGE, USN_REASON_DATA_EXTEND,
-        USN_REASON_DATA_OVERWRITE, USN_REASON_DATA_TRUNCATION, USN_REASON_FILE_CREATE,
-        USN_REASON_FILE_DELETE, USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME,
-        USN_RECORD_V2, USN_RECORD_V3,
+        USN_REASON_BASIC_INFO_CHANGE, USN_REASON_DATA_EXTEND, USN_REASON_DATA_OVERWRITE,
+        USN_REASON_DATA_TRUNCATION, USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE,
+        USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME,
     };
 
-    const DRIVE_FIXED_VAL: u32 = 3;
-
-    struct OwnedHandle(HANDLE);
-    impl Drop for OwnedHandle {
-        fn drop(&mut self) {
-            if self.0 != INVALID_HANDLE_VALUE && !self.0.is_null() {
-                // SAFETY: `self.0` is an open Win32 handle owned exclusively by this wrapper.
-                unsafe {
-                    let _ = CloseHandle(self.0);
-                }
-            }
-        }
-    }
-
-    fn open_volume_handle(drive_letter: char) -> Result<OwnedHandle, u32> {
-        let wide: Vec<u16> = format!("\\\\.\\{}:", drive_letter.to_ascii_uppercase())
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        // SAFETY: `wide` is NUL-terminated UTF-16 volume device path.
-        let handle = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                GENERIC_READ,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_SEQUENTIAL_SCAN,
-                ptr::null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            // SAFETY: Thread-local last error from `CreateFileW`.
-            Err(unsafe { GetLastError() })
-        } else {
-            Ok(OwnedHandle(handle))
-        }
-    }
+    const DRIVE_FIXED: u32 = 3;
+    const RECORD_NUMBER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
     pub fn enumerate_local_volumes() -> Vec<VolumeInfo> {
-        let mut buf = vec![0u16; 512];
-        // SAFETY: `buf` is a writable UTF-16 buffer of length `buf.len()`.
-        let len = unsafe { GetLogicalDriveStringsW(buf.len() as u32, buf.as_mut_ptr()) } as usize;
-        if len == 0 {
-            return Vec::new();
-        }
         let mut out = Vec::new();
-        for slice in buf[..len.min(buf.len())].split(|&c| c == 0) {
-            if slice.is_empty() {
+        // SAFETY: `GetLogicalDrives` takes no pointers and returns a 26-bit drive mask.
+        let mask = unsafe { GetLogicalDrives() };
+        for bit in 0..26u32 {
+            if (mask & (1u32 << bit)) == 0 {
                 continue;
             }
-            let root = OsString::from_wide(slice).to_string_lossy().into_owned();
-            let Some(letter) = root.chars().next() else {
-                continue;
-            };
-            let wide_root: Vec<u16> = slice.iter().copied().chain(std::iter::once(0)).collect();
-            // SAFETY: `wide_root` is NUL-terminated.
+            let letter = (b'A' + bit as u8) as char;
+            let root = format!("{letter}:\\");
+            let wide_root: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+
+            // SAFETY: `wide_root` is NUL-terminated UTF-16.
             let drive_type = unsafe { GetDriveTypeW(wide_root.as_ptr()) };
             let mut fs_buf = [0u16; 64];
             let mut serial = 0u32;
-            // SAFETY: Valid NUL-terminated root path and writable buffers.
+            // SAFETY: Output buffers are valid writable memory with matching lengths.
             let ok = unsafe {
                 GetVolumeInformationW(
                     wide_root.as_ptr(),
@@ -658,19 +997,16 @@ mod win_imp {
                     fs_buf.len() as u32,
                 )
             };
-            let fs_name = if ok != 0 {
-                let end = fs_buf.iter().position(|&c| c == 0).unwrap_or(fs_buf.len());
-                OsString::from_wide(&fs_buf[..end])
-                    .to_string_lossy()
-                    .into_owned()
-            } else {
-                String::new()
-            };
+            if ok == 0 {
+                continue;
+            }
+            let fs_len = fs_buf.iter().position(|&c| c == 0).unwrap_or(fs_buf.len());
+            let fs_name = String::from_utf16_lossy(&fs_buf[..fs_len]);
             out.push(VolumeInfo {
-                letter: letter.to_ascii_uppercase(),
+                letter,
                 root_path: root,
                 is_ntfs: fs_name.eq_ignore_ascii_case("NTFS"),
-                is_fixed: drive_type == DRIVE_FIXED_VAL,
+                is_fixed: drive_type == DRIVE_FIXED,
                 fs_name,
                 serial,
             });
@@ -678,334 +1014,296 @@ mod win_imp {
         out
     }
 
-    fn query_journal_on_handle(handle: HANDLE) -> Result<UsnJournalCheckpoint, UsnPollError> {
-        let mut data: USN_JOURNAL_DATA_V0 = unsafe { MaybeUninit::zeroed().assume_init() };
-        let mut bytes_ret = 0u32;
-        // SAFETY: Output buffer matches `FSCTL_QUERY_USN_JOURNAL`.
-        let ok = unsafe {
-            DeviceIoControl(
-                handle,
-                FSCTL_QUERY_USN_JOURNAL,
-                ptr::null(),
-                0,
-                (&raw mut data).cast(),
-                size_of::<USN_JOURNAL_DATA_V0>() as u32,
-                &raw mut bytes_ret,
-                ptr::null_mut(),
-            )
-        };
-        if ok != 0 {
-            Ok(UsnJournalCheckpoint {
-                journal_id: data.UsnJournalID,
-                first_usn: data.FirstUsn,
-                next_usn: data.NextUsn,
-            })
-        } else {
-            // SAFETY: Thread-local Win32 error code.
-            let err = unsafe { GetLastError() };
-            Err(map_usn_err(err))
+    fn map_ntfs_reader_err(drive: char, err: NtfsReaderError) -> MftError {
+        match err {
+            NtfsReaderError::AccessDenied => MftError::AccessDenied { drive },
+            NtfsReaderError::InvalidBootSector { field } => MftError::InvalidVolumeGeometry {
+                drive,
+                details: format!("invalid boot sector field '{field}'"),
+            },
+            NtfsReaderError::InvalidDataRun { details } => MftError::MalformedRunlist {
+                details: details.to_owned(),
+            },
+            NtfsReaderError::InvalidMftRecord { position } => MftError::MalformedRecord {
+                details: format!("invalid MFT record at byte position {position}"),
+            },
+            NtfsReaderError::MftRecordFixupFailed { number } => MftError::MalformedRecord {
+                details: format!("MFT record {number} failed USA fixup"),
+            },
+            NtfsReaderError::MissingMftAttribute { attribute } => MftError::MalformedRecord {
+                details: format!("missing required MFT attribute '{attribute}'"),
+            },
+            NtfsReaderError::AllocationTooLarge { size } => MftError::AllocationTooLarge { size },
+            other => MftError::Io {
+                drive,
+                message: other.to_string(),
+            },
         }
     }
 
-    fn map_usn_err(err: u32) -> UsnPollError {
-        if err == ERROR_ACCESS_DENIED {
-            UsnPollError::AccessDenied
-        } else if err == ERROR_JOURNAL_NOT_ACTIVE {
-            UsnPollError::JournalNotActive
-        } else if err == ERROR_JOURNAL_ENTRY_DELETED {
-            UsnPollError::JournalWrapped
+    fn map_usn_rs_err_to_mft(drive: char, err: UsnError) -> MftError {
+        if err.is_permission_denied() {
+            MftError::AccessDenied { drive }
+        } else if err.is_parse_error() {
+            MftError::MalformedRecord {
+                details: err.to_string(),
+            }
         } else {
-            UsnPollError::Io(format!("Win32 error {err}"))
+            MftError::Io {
+                drive,
+                message: err.to_string(),
+            }
+        }
+    }
+
+    fn map_usn_rs_err_to_poll(err: UsnError) -> UsnPollError {
+        if err.is_permission_denied() {
+            UsnPollError::AccessDenied
+        } else if matches!(err, UsnError::JournalNotActive) {
+            UsnPollError::JournalNotActive
+        } else if err.is_parse_error() {
+            UsnPollError::InvalidRecord(err.to_string())
+        } else {
+            UsnPollError::Io(err.to_string())
+        }
+    }
+
+    fn map_ntfs_journal_err(err: NtfsReaderError) -> UsnPollError {
+        match err {
+            NtfsReaderError::AccessDenied => UsnPollError::AccessDenied,
+            NtfsReaderError::JournalNotActive => UsnPollError::JournalNotActive,
+            NtfsReaderError::JournalEntryDeleted => UsnPollError::JournalWrapped,
+            NtfsReaderError::JournalIdMismatch => UsnPollError::JournalIdMismatch,
+            NtfsReaderError::JournalDeleteInProgress => UsnPollError::JournalDeleteInProgress,
+            NtfsReaderError::InvalidUsnRecord { details } => {
+                UsnPollError::InvalidRecord(details.to_owned())
+            }
+            other => UsnPollError::Io(other.to_string()),
         }
     }
 
     pub fn query_usn_journal(drive_letter: char) -> Result<UsnJournalCheckpoint, UsnPollError> {
-        let handle = open_volume_handle(drive_letter).map_err(map_usn_err)?;
-        query_journal_on_handle(handle.0)
+        let letter = drive_letter.to_ascii_uppercase();
+        let vol = UsnVolume::from_drive_letter(letter).map_err(map_usn_rs_err_to_poll)?;
+        let data = vol.journal().query().map_err(map_usn_rs_err_to_poll)?;
+        Ok(UsnJournalCheckpoint {
+            journal_id: data.journal_id,
+            first_usn: data.first_usn.get(),
+            next_usn: data.next_usn.get(),
+        })
     }
 
-    fn read_exact_at(handle: HANDLE, byte_offset: i64, buf: &mut [u8]) -> Result<usize, u32> {
-        // SAFETY: `SetFilePointerEx` + `ReadFile` on valid volume handle and mutable buffer.
-        unsafe {
-            let mut new_pos = 0i64;
-            if SetFilePointerEx(handle, byte_offset, &raw mut new_pos, FILE_BEGIN) == 0 {
-                return Err(GetLastError());
-            }
-            let mut total = 0usize;
-            while total < buf.len() {
-                let to_read = (buf.len() - total).min(u32::MAX as usize) as u32;
-                let mut read = 0u32;
-                if ReadFile(
-                    handle,
-                    buf[total..].as_mut_ptr(),
-                    to_read,
-                    &raw mut read,
-                    ptr::null_mut(),
-                ) == 0
-                {
-                    return Err(GetLastError());
+    fn offset_dt_to_unix_u32(ts: i64) -> u32 {
+        ts.clamp(0, i64::from(u32::MAX)) as u32
+    }
+
+    pub fn scan_volume_raw_mft_with_diagnostics(
+        drive_letter: char,
+        allow_fallback: bool,
+    ) -> Result<MftScanResult, MftError> {
+        let drive = drive_letter.to_ascii_uppercase();
+        // Capture USN checkpoint BEFORE scanning so any concurrent change during the scan has
+        // USN >= start_checkpoint.next_usn and is replayed losslessly after handoff.
+        let start_checkpoint = query_usn_journal(drive).ok();
+
+        match run_ntfs_reader_mft_scan(drive, start_checkpoint) {
+            Ok(res) => Ok(res),
+            Err(raw_err) if allow_fallback && raw_err.is_recoverable() => {
+                // Never mask AccessDenied with another doomed Admin-only call.
+                if matches!(raw_err, MftError::AccessDenied { .. }) {
+                    return Err(raw_err);
                 }
-                if read == 0 {
-                    break;
-                }
-                total += read as usize;
+                let mut fallback = scan_volume_usn_enum(drive)?;
+                fallback.diagnostics.backend = MftScanBackend::RawMftFallbackToUsnEnum;
+                fallback.diagnostics.completeness = ScanCompleteness::Partial;
+                fallback.diagnostics.fallback_reason = Some(raw_err.to_string());
+                fallback
+                    .diagnostics
+                    .warnings
+                    .push(format!("raw $MFT scan fell back to FSCTL_ENUM_USN_DATA: {raw_err}"));
+                Ok(fallback)
             }
-            Ok(total)
+            Err(raw_err) => Err(raw_err),
         }
     }
 
-    pub fn scan_volume_raw_mft(
-        drive_letter: char,
-    ) -> Result<(Vec<RawFileRecord>, Option<UsnJournalCheckpoint>), String> {
-        let handle = open_volume_handle(drive_letter)
-            .map_err(|e| format!("open \\\\.\\{}: failed (Win32 error {e})", drive_letter))?;
+    fn run_ntfs_reader_mft_scan(
+        drive: char,
+        start_checkpoint: Option<UsnJournalCheckpoint>,
+    ) -> Result<MftScanResult, MftError> {
+        let vol_path = format!(r"\\.\{drive}:");
+        let volume = NtfsVolume::new(&vol_path).map_err(|e| map_ntfs_reader_err(drive, e))?;
+        let record_size = volume.file_record_size();
+        let mut scan = MftScan::new(volume).map_err(|e| map_ntfs_reader_err(drive, e))?;
 
-        let mut vol_data: NTFS_VOLUME_DATA_BUFFER = unsafe { MaybeUninit::zeroed().assume_init() };
-        let mut bytes_ret = 0u32;
-        // SAFETY: Output buffer matches `FSCTL_GET_NTFS_VOLUME_DATA`.
-        let ok = unsafe {
-            DeviceIoControl(
-                handle.0,
-                FSCTL_GET_NTFS_VOLUME_DATA,
-                ptr::null(),
-                0,
-                (&raw mut vol_data).cast(),
-                size_of::<NTFS_VOLUME_DATA_BUFFER>() as u32,
-                &raw mut bytes_ret,
-                ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            // SAFETY: Thread-local Win32 error code.
-            let err = unsafe { GetLastError() };
-            return Err(format!(
-                "FSCTL_GET_NTFS_VOLUME_DATA failed on {}:\\ (Win32 error {err})",
-                drive_letter
+        let record_count = scan.record_count();
+        let mut records = Vec::with_capacity((record_count as usize / 2).min(4_000_000));
+        let mut chunks_processed = 0u64;
+        let mut skipped_records = 0u64;
+
+        while let Some(chunk) = scan
+            .next_chunk()
+            .map_err(|e| map_ntfs_reader_err(drive, e))?
+        {
+            chunks_processed += 1;
+            for file in chunk.files() {
+                let is_dir = file.is_directory();
+                let file_id = file.number();
+                let std_info = file.standard_information();
+                let std_mtime = std_info
+                    .as_ref()
+                    .map(|si| offset_dt_to_unix_u32(si.modified().unix_timestamp()))
+                    .unwrap_or(0);
+                let std_attrs = std_info.as_ref().map_or(0, |si| si.file_attributes());
+                let size = if is_dir {
+                    0
+                } else {
+                    file.data_streams()
+                        .find(|s| s.name.is_none())
+                        .map_or(0, |s| s.size)
+                };
+                let flags = dos_attrs_to_record_flags(std_attrs, is_dir);
+
+                let mut emitted_any = false;
+                for link in file.hard_links() {
+                    let name = link.to_os_string().to_string_lossy().into_owned();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    records.push(RawFileRecord {
+                        file_id,
+                        parent_id: link.parent_number(),
+                        name,
+                        size,
+                        mtime_unix_secs: std_mtime,
+                        flags,
+                    });
+                    emitted_any = true;
+                }
+                if !emitted_any {
+                    skipped_records += 1;
+                }
+            }
+        }
+
+        let malformed_records = scan.corrupt_records();
+        let end_checkpoint = query_usn_journal(drive).ok();
+        let mut warnings = Vec::new();
+        if malformed_records > 0 {
+            warnings.push(format!(
+                "ntfs-reader skipped {malformed_records} corrupt MFT record(s) during scan"
             ));
         }
-
-        let sector_size = (vol_data.BytesPerSector as usize).max(512);
-        let cluster_size = (vol_data.BytesPerCluster as usize).max(sector_size);
-        let record_size = (vol_data.BytesPerFileRecordSegment as usize).max(1024);
-
-        let mut rec0 = vec![0u8; record_size];
-        let rec0_off = vol_data.MftStartLcn * cluster_size as i64;
-        if read_exact_at(handle.0, rec0_off, &mut rec0).unwrap_or(0) < record_size {
-            drop(handle);
-            return scan_volume_usn_enum(drive_letter);
+        if let (Some(start), Some(end)) = (start_checkpoint, end_checkpoint) {
+            if start.journal_id != end.journal_id || start.next_usn < end.first_usn {
+                warnings.push(
+                    "USN journal wrapped or was recreated while raw $MFT scan was running"
+                        .to_owned(),
+                );
+            }
         }
 
-        let Some((extents, mft_real_size)) = parse_mft_record0_extents(&mut rec0, sector_size)
-        else {
-            drop(handle);
-            return scan_volume_usn_enum(drive_letter);
+        let completeness = if malformed_records == 0 && warnings.is_empty() {
+            ScanCompleteness::Complete
+        } else {
+            ScanCompleteness::Partial
         };
 
-        let checkpoint = query_journal_on_handle(handle.0).ok();
-        let total_records_est = (mft_real_size as usize) / record_size;
-        let mut all_records = Vec::with_capacity(total_records_est / 2);
-
-        // Stream in 4 MiB chunks aligned to `record_size` & `sector_size` for peak NVMe throughput.
-        let chunk_target = 4 * 1024 * 1024;
-        let chunk_bytes = (chunk_target / record_size).max(1) * record_size;
-        let mut io_buf = vec![0u8; chunk_bytes];
-        let mut record_index_base: u64 = 0;
-        let mut remaining_mft_bytes = mft_real_size;
-
-        for (lcn, clusters) in extents {
-            if remaining_mft_bytes == 0 {
-                break;
-            }
-            let extent_bytes = (clusters * cluster_size as u64).min(remaining_mft_bytes);
-            let mut extent_pos = 0u64;
-            let base_byte_off = lcn * cluster_size as i64;
-
-            while extent_pos < extent_bytes {
-                let to_read = ((extent_bytes - extent_pos) as usize).min(chunk_bytes);
-                let aligned_read = (to_read / record_size) * record_size;
-                if aligned_read == 0 {
-                    break;
-                }
-                let got = read_exact_at(
-                    handle.0,
-                    base_byte_off + extent_pos as i64,
-                    &mut io_buf[..aligned_read],
-                )
-                .map_err(|e| format!("ReadFile($MFT) failed (Win32 error {e})"))?;
-                let usable = (got / record_size) * record_size;
-                if usable == 0 {
-                    break;
-                }
-
-                let threads = crate::process_metrics::logical_cpu_count().clamp(1, 16);
-                let total_recs = usable / record_size;
-                let recs_per_thread = (total_recs + threads - 1) / threads;
-                let bytes_per_thread = recs_per_thread.max(1) * record_size;
-
-                let mut thread_results: Vec<Vec<RawFileRecord>> = Vec::with_capacity(threads);
-                std::thread::scope(|s| {
-                    let mut handles = Vec::with_capacity(threads);
-                    let mut base_rec = record_index_base;
-                    for slice in io_buf[..usable].chunks_mut(bytes_per_thread) {
-                        let count = (slice.len() / record_size) as u64;
-                        let start_idx = base_rec;
-                        base_rec += count;
-                        handles.push(s.spawn(move || {
-                            let mut local = Vec::with_capacity(count as usize);
-                            for (i, rec_buf) in slice.chunks_mut(record_size).enumerate() {
-                                parse_mft_record(
-                                    rec_buf,
-                                    start_idx + i as u64,
-                                    sector_size,
-                                    &mut local,
-                                );
-                            }
-                            local
-                        }));
-                    }
-                    for h in handles {
-                        if let Ok(v) = h.join() {
-                            thread_results.push(v);
-                        }
-                    }
-                });
-
-                for v in thread_results {
-                    all_records.extend(v);
-                }
-                let recs_done = (usable / record_size) as u64;
-                record_index_base += recs_done;
-                extent_pos += usable as u64;
-                remaining_mft_bytes = remaining_mft_bytes.saturating_sub(usable as u64);
-            }
-        }
-
-        Ok((all_records, checkpoint))
+        Ok(MftScanResult {
+            records,
+            start_checkpoint,
+            end_checkpoint,
+            diagnostics: MftScanDiagnostics {
+                backend: MftScanBackend::RawMftNtfsReader,
+                completeness,
+                records_scanned: record_count,
+                malformed_records,
+                skipped_records,
+                extents_processed: chunks_processed,
+                bytes_processed: record_count.saturating_mul(record_size),
+                fallback_reason: None,
+                warnings,
+            },
+        })
     }
 
-    pub fn scan_volume_usn_enum(
-        drive_letter: char,
-    ) -> Result<(Vec<RawFileRecord>, Option<UsnJournalCheckpoint>), String> {
-        let handle = open_volume_handle(drive_letter)
-            .map_err(|e| format!("open \\\\.\\{}: failed (Win32 error {e})", drive_letter))?;
-        let checkpoint = query_journal_on_handle(handle.0).ok();
+    pub fn scan_volume_usn_enum(drive_letter: char) -> Result<MftScanResult, MftError> {
+        let drive = drive_letter.to_ascii_uppercase();
+        let vol = UsnVolume::from_drive_letter(drive).map_err(|e| map_usn_rs_err_to_mft(drive, e))?;
+        let start_checkpoint = vol.journal().query().ok().map(|d| UsnJournalCheckpoint {
+            journal_id: d.journal_id,
+            first_usn: d.first_usn.get(),
+            next_usn: d.next_usn.get(),
+        });
 
-        let high_usn = checkpoint.map_or(i64::MAX, |c| c.next_usn);
-        let mut enum_data = MFT_ENUM_DATA_V0 {
-            StartFileReferenceNumber: 0,
-            LowUsn: 0,
-            HighUsn: high_usn,
-        };
-        let mut buf = vec![0u8; 256 * 1024];
-        let mut out = Vec::with_capacity(262_144);
+        let high_usn = start_checkpoint.map_or(i64::MAX, |c| c.next_usn);
+        let opts = MftIterOptions::builder()
+            .low_usn(Usn::ZERO)
+            .high_usn(Usn::new(high_usn))
+            .buffer_bytes(NonZeroUsize::new(256 * 1024).expect("non-zero buffer"))
+            .build()
+            .map_err(|e| map_usn_rs_err_to_mft(drive, e))?;
 
-        loop {
-            let mut bytes_ret = 0u32;
-            // SAFETY: Valid input/output buffers for `FSCTL_ENUM_USN_DATA`.
-            let ok = unsafe {
-                DeviceIoControl(
-                    handle.0,
-                    FSCTL_ENUM_USN_DATA,
-                    (&raw const enum_data).cast(),
-                    size_of::<MFT_ENUM_DATA_V0>() as u32,
-                    buf.as_mut_ptr().cast(),
-                    buf.len() as u32,
-                    &raw mut bytes_ret,
-                    ptr::null_mut(),
-                )
-            };
-            if ok == 0 {
-                // SAFETY: Thread-local Win32 error code.
-                let err = unsafe { GetLastError() };
-                if err == ERROR_HANDLE_EOF {
-                    break;
-                }
-                return Err(format!(
-                    "FSCTL_ENUM_USN_DATA failed on {}:\\ (Win32 error {err})",
-                    drive_letter
-                ));
-            }
-            let total = bytes_ret as usize;
-            if total < 8 {
-                break;
-            }
-            enum_data.StartFileReferenceNumber =
-                u64::from_le_bytes(buf[0..8].try_into().unwrap_or([0; 8]));
+        let mut records = Vec::with_capacity(262_144);
+        let mut records_scanned = 0u64;
+        let mut malformed_records = 0u64;
+        let mut warnings = Vec::new();
 
-            let mut off = 8usize;
-            while off + 8 <= total {
-                let rec_len = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap_or([0; 4]))
-                    as usize;
-                let major_ver = u16::from_le_bytes([buf[off + 4], buf[off + 5]]);
-                if rec_len < 16 || off + rec_len > total {
-                    break;
-                }
-                if let Some(rec) = parse_usn_buffer_record(&buf[off..off + rec_len], major_ver) {
-                    out.push(RawFileRecord {
-                        file_id: rec.file_id,
-                        parent_id: rec.parent_id,
-                        name: rec.name,
+        for item in vol.mft().iter_with_options(opts) {
+            match item {
+                Ok(entry) => {
+                    records_scanned += 1;
+                    let is_dir = entry.is_dir();
+                    let flags = dos_attrs_to_record_flags(entry.file_attributes.bits(), is_dir);
+                    let file_id = (entry.fid.as_u128() as u64) & RECORD_NUMBER_MASK;
+                    let parent_id = (entry.parent_fid.as_u128() as u64) & RECORD_NUMBER_MASK;
+                    records.push(RawFileRecord {
+                        file_id,
+                        parent_id,
+                        name: entry.file_name.to_string_lossy().into_owned(),
                         size: 0,
                         mtime_unix_secs: 0,
-                        flags: rec.flags,
+                        flags,
                     });
                 }
-                off += rec_len;
+                Err(err) if err.is_parse_error() => {
+                    malformed_records += 1;
+                    if warnings.len() < 16 {
+                        warnings.push(format!("FSCTL_ENUM_USN_DATA parse error: {err}"));
+                    }
+                }
+                Err(err) => return Err(map_usn_rs_err_to_mft(drive, err)),
             }
         }
 
-        Ok((out, checkpoint))
-    }
+        let end_checkpoint = vol.journal().query().ok().map(|d| UsnJournalCheckpoint {
+            journal_id: d.journal_id,
+            first_usn: d.first_usn.get(),
+            next_usn: d.next_usn.get(),
+        });
 
-    struct ParsedUsn {
-        usn: i64,
-        file_id: u64,
-        parent_id: u64,
-        name: String,
-        flags: u16,
-        reason: u32,
-    }
+        let completeness = if malformed_records == 0 && warnings.is_empty() {
+            ScanCompleteness::Complete
+        } else {
+            ScanCompleteness::Partial
+        };
 
-    fn parse_usn_buffer_record(slice: &[u8], major_ver: u16) -> Option<ParsedUsn> {
-        if major_ver == 2 && slice.len() >= size_of::<USN_RECORD_V2>() {
-            // SAFETY: Length verified; `read_unaligned` handles arbitrary record packing.
-            let rec = unsafe { ptr::read_unaligned(slice.as_ptr().cast::<USN_RECORD_V2>()) };
-            let name_off = rec.FileNameOffset as usize;
-            let name_len = rec.FileNameLength as usize;
-            if name_off + name_len <= slice.len() {
-                let name = utf16le_to_string(&slice[name_off..name_off + name_len])?;
-                let is_dir = (rec.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-                return Some(ParsedUsn {
-                    usn: rec.Usn,
-                    file_id: rec.FileReferenceNumber & 0x0000_FFFF_FFFF_FFFF,
-                    parent_id: rec.ParentFileReferenceNumber & 0x0000_FFFF_FFFF_FFFF,
-                    name,
-                    flags: dos_attrs_to_record_flags(rec.FileAttributes, is_dir),
-                    reason: rec.Reason,
-                });
-            }
-        } else if major_ver == 3 && slice.len() >= size_of::<USN_RECORD_V3>() {
-            // SAFETY: Length verified; `read_unaligned` handles arbitrary record packing.
-            let rec = unsafe { ptr::read_unaligned(slice.as_ptr().cast::<USN_RECORD_V3>()) };
-            let name_off = rec.FileNameOffset as usize;
-            let name_len = rec.FileNameLength as usize;
-            if name_off + name_len <= slice.len() {
-                let name = utf16le_to_string(&slice[name_off..name_off + name_len])?;
-                let is_dir = (rec.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-                let fid = u64::from_le_bytes(rec.FileReferenceNumber.Identifier[0..8].try_into().ok()?);
-                let pid =
-                    u64::from_le_bytes(rec.ParentFileReferenceNumber.Identifier[0..8].try_into().ok()?);
-                return Some(ParsedUsn {
-                    usn: rec.Usn,
-                    file_id: fid & 0x0000_FFFF_FFFF_FFFF,
-                    parent_id: pid & 0x0000_FFFF_FFFF_FFFF,
-                    name,
-                    flags: dos_attrs_to_record_flags(rec.FileAttributes, is_dir),
-                    reason: rec.Reason,
-                });
-            }
-        }
-        None
+        Ok(MftScanResult {
+            records,
+            start_checkpoint,
+            end_checkpoint,
+            diagnostics: MftScanDiagnostics {
+                backend: MftScanBackend::UsnEnum,
+                completeness,
+                records_scanned,
+                malformed_records,
+                skipped_records: 0,
+                extents_processed: 0,
+                bytes_processed: 0,
+                fallback_reason: None,
+                warnings,
+            },
+        })
     }
 
     fn classify_reason(reason: u32) -> UsnChangeKind {
@@ -1029,71 +1327,55 @@ mod win_imp {
         }
     }
 
-    pub fn poll_usn_journal(
+    pub fn poll_usn_journal_lossless(
         drive_letter: char,
-        checkpoint: &mut UsnJournalCheckpoint,
-        timeout_ms: u64,
-    ) -> Result<Vec<UsnChangeEvent>, UsnPollError> {
-        let handle = open_volume_handle(drive_letter).map_err(map_usn_err)?;
-        let input = READ_USN_JOURNAL_DATA_V0 {
-            StartUsn: checkpoint.next_usn,
-            ReasonMask: 0xFFFF_FFFF,
-            ReturnOnlyOnClose: 0,
-            Timeout: timeout_ms,
-            BytesToWaitFor: if timeout_ms > 0 { 1 } else { 0 },
-            UsnJournalID: checkpoint.journal_id,
-        };
+        checkpoint: &UsnJournalCheckpoint,
+    ) -> Result<(Vec<UsnChangeEvent>, i64), UsnPollError> {
+        let drive = drive_letter.to_ascii_uppercase();
+        let vol_path = format!(r"\\.\{drive}:");
+        let volume = NtfsVolume::new(&vol_path).map_err(map_ntfs_journal_err)?;
 
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut bytes_ret = 0u32;
-        // SAFETY: Input/output buffers match `FSCTL_READ_USN_JOURNAL`.
-        let ok = unsafe {
-            DeviceIoControl(
-                handle.0,
-                FSCTL_READ_USN_JOURNAL,
-                (&raw const input).cast(),
-                size_of::<READ_USN_JOURNAL_DATA_V0>() as u32,
-                buf.as_mut_ptr().cast(),
-                buf.len() as u32,
-                &raw mut bytes_ret,
-                ptr::null_mut(),
-            )
+        let options = JournalOptions {
+            reason_mask: Reason::ALL,
+            next_usn: NextUsn::Custom(JournalPosition {
+                journal_id: checkpoint.journal_id,
+                usn: checkpoint.next_usn,
+            }),
+            max_history_size: HistorySize::Limited(4096),
         };
-        if ok == 0 {
-            // SAFETY: Thread-local Win32 error code.
-            return Err(map_usn_err(unsafe { GetLastError() }));
+        let mut journal = Journal::new(volume, options).map_err(map_ntfs_journal_err)?;
+        if checkpoint.next_usn < journal.first_usn() {
+            return Err(UsnPollError::JournalWrapped);
         }
-        let total = bytes_ret as usize;
-        if total < 8 {
-            return Ok(Vec::new());
-        }
-        checkpoint.next_usn = i64::from_le_bytes(buf[0..8].try_into().unwrap_or([0; 8]));
 
         let mut events = Vec::new();
-        let mut off = 8usize;
-        while off + 8 <= total {
-            let rec_len =
-                u32::from_le_bytes(buf[off..off + 4].try_into().unwrap_or([0; 4])) as usize;
-            let major_ver = u16::from_le_bytes([buf[off + 4], buf[off + 5]]);
-            if rec_len < 16 || off + rec_len > total {
-                break;
-            }
-            if let Some(rec) = parse_usn_buffer_record(&buf[off..off + rec_len], major_ver) {
-                let kind = classify_reason(rec.reason);
+        loop {
+            let page = journal
+                .read_sized(64 * 1024)
+                .map_err(map_ntfs_journal_err)?;
+            for rec in page.records {
+                let reason_bits = rec.reason.bits();
+                let is_dir = (rec.file_attributes & 0x0010) != 0;
+                let flags = dos_attrs_to_record_flags(rec.file_attributes, is_dir);
+                let file_id = (rec.file_id.as_u128() as u64) & RECORD_NUMBER_MASK;
+                let parent_id = (rec.parent_id.as_u128() as u64) & RECORD_NUMBER_MASK;
                 events.push(UsnChangeEvent {
                     usn: rec.usn,
-                    file_id: rec.file_id,
-                    parent_id: rec.parent_id,
-                    name: rec.name,
-                    is_dir: (rec.flags & RECORD_FLAG_IS_DIR) != 0,
-                    flags: rec.flags,
-                    reason: rec.reason,
-                    kind,
+                    file_id,
+                    parent_id,
+                    name: rec.name.to_string_lossy().into_owned(),
+                    is_dir,
+                    flags,
+                    reason: reason_bits,
+                    kind: classify_reason(reason_bits),
                 });
             }
-            off += rec_len;
+            if page.caught_up {
+                break;
+            }
         }
-        Ok(events)
+
+        Ok((events, journal.next_usn()))
     }
 }
 
@@ -1101,38 +1383,38 @@ mod win_imp {
 mod tests {
     use super::*;
 
-    fn make_synthetic_mft_record(name: &str, parent_id: u64, file_size: u64, is_dir: bool) -> Vec<u8> {
+    fn make_synthetic_mft_record(
+        name: &str,
+        parent_id: u64,
+        file_size: u64,
+        is_dir: bool,
+    ) -> Vec<u8> {
         let mut rec = vec![0u8; 1024];
         rec[0..4].copy_from_slice(b"FILE");
-        // USA offset = 48, count = 3 (1 USN + 2 sectors of 512 bytes)
         rec[4..6].copy_from_slice(&48u16.to_le_bytes());
         rec[6..8].copy_from_slice(&3u16.to_le_bytes());
-        // First attribute offset = 56
         rec[20..22].copy_from_slice(&56u16.to_le_bytes());
-        // Flags: IN_USE (1) | optional DIR (2)
         let flags: u16 = if is_dir { 3 } else { 1 };
         rec[22..24].copy_from_slice(&flags.to_le_bytes());
 
-        // Write USA check value and original sector tail bytes
         let usn: u16 = 0x5A3C;
         rec[48..50].copy_from_slice(&usn.to_le_bytes());
-        rec[50..52].copy_from_slice(&[0x11, 0x22]); // orig bytes at 510..512
-        rec[52..54].copy_from_slice(&[0x33, 0x44]); // orig bytes at 1022..1024
+        rec[50..52].copy_from_slice(&[0x11, 0x22]);
+        rec[52..54].copy_from_slice(&[0x33, 0x44]);
 
         let mut off = 56usize;
-        // Attribute 0x10 ($STANDARD_INFORMATION, resident, 24+48 = 72 bytes)
+        // $STANDARD_INFORMATION
         rec[off..off + 4].copy_from_slice(&0x10u32.to_le_bytes());
         rec[off + 4..off + 8].copy_from_slice(&72u32.to_le_bytes());
-        rec[off + 8] = 0; // resident
+        rec[off + 8] = 0;
         rec[off + 16..off + 20].copy_from_slice(&48u32.to_le_bytes());
         rec[off + 20..off + 22].copy_from_slice(&24u16.to_le_bytes());
-        // mtime = 134_000_000_000_000_000 (~2025)
         let ft: u64 = 134_000_000_000_000_000;
         rec[off + 24 + 8..off + 24 + 16].copy_from_slice(&ft.to_le_bytes());
         rec[off + 24 + 32..off + 24 + 36].copy_from_slice(&0x20u32.to_le_bytes());
         off += 72;
 
-        // Attribute 0x30 ($FILE_NAME, resident)
+        // $FILE_NAME
         let utf16: Vec<u16> = name.encode_utf16().collect();
         let val_len = 66 + utf16.len() * 2;
         let attr_len = ((24 + val_len) + 7) & !7;
@@ -1143,29 +1425,26 @@ mod tests {
         rec[off + 20..off + 22].copy_from_slice(&24u16.to_le_bytes());
         rec[off + 24..off + 32].copy_from_slice(&parent_id.to_le_bytes());
         rec[off + 24 + 64] = utf16.len() as u8;
-        rec[off + 24 + 65] = 1; // Win32 namespace
+        rec[off + 24 + 65] = 1;
         for (i, unit) in utf16.iter().enumerate() {
             let p = off + 24 + 66 + i * 2;
             rec[p..p + 2].copy_from_slice(&unit.to_le_bytes());
         }
         off += attr_len;
 
-        // Attribute 0x80 ($DATA, non-resident for arbitrary file_size)
         if !is_dir {
             let data_attr_len = 72u32;
             rec[off..off + 4].copy_from_slice(&0x80u32.to_le_bytes());
             rec[off + 4..off + 8].copy_from_slice(&data_attr_len.to_le_bytes());
-            rec[off + 8] = 1; // non-resident
+            rec[off + 8] = 1;
             rec[off + 48..off + 56].copy_from_slice(&file_size.to_le_bytes());
             off += data_attr_len as usize;
         }
 
-        // End marker
         rec[off..off + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
         let bytes_in_use = (off + 8) as u32;
         rec[24..28].copy_from_slice(&bytes_in_use.to_le_bytes());
 
-        // Overwrite sector tails with USN so fixup must restore them
         rec[510..512].copy_from_slice(&usn.to_le_bytes());
         rec[1022..1024].copy_from_slice(&usn.to_le_bytes());
         rec
@@ -1175,7 +1454,9 @@ mod tests {
     fn parses_synthetic_mft_record_with_usa_fixup() {
         let mut rec = make_synthetic_mft_record("Cargo.toml", 42, 123_456, false);
         let mut out = Vec::new();
-        parse_mft_record(&mut rec, 100, 512, &mut out);
+        let outcome =
+            parse_mft_record_checked(&mut rec, 100, 512, &mut out).expect("valid record");
+        assert_eq!(outcome, MftRecordParseOutcome::Parsed { emitted: 1 });
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].file_id, 100);
         assert_eq!(out[0].parent_id, 42);
@@ -1186,13 +1467,94 @@ mod tests {
     }
 
     #[test]
-    fn decodes_signed_ntfs_data_runlist_extents() {
-        // Run 1: len=1 byte (0x10 clusters), off=2 bytes (+0x0400)
-        // Run 2: len=1 byte (0x08 clusters), off=2 bytes (-0x0100 = 0xFF00)
-        // End: 0x00
+    fn rejects_malformed_file_records_and_usa_mismatch() {
+        let mut bad_magic = vec![0u8; 1024];
+        bad_magic[0..4].copy_from_slice(b"BAAD");
+        let mut out = Vec::new();
+        assert!(matches!(
+            parse_mft_record_checked(&mut bad_magic, 1, 512, &mut out),
+            Err(MftError::MalformedRecord { .. })
+        ));
+
+        // Corrupt sector tail so USA sequence check fails
+        let mut bad_usa = make_synthetic_mft_record("corrupt.bin", 5, 10, false);
+        bad_usa[510] ^= 0xFF;
+        assert!(matches!(
+            parse_mft_record_checked(&mut bad_usa, 2, 512, &mut out),
+            Err(MftError::MalformedRecord { .. })
+        ));
+
+        // Truncated record shorter than 48-byte header
+        let mut short = vec![0u8; 32];
+        assert!(matches!(
+            parse_mft_record_checked(&mut short, 3, 512, &mut out),
+            Err(MftError::MalformedRecord { .. })
+        ));
+    }
+
+    #[test]
+    fn decodes_and_validates_ntfs_data_runlists() {
         let runlist = [0x21u8, 0x10, 0x00, 0x04, 0x21, 0x08, 0x00, 0xFF, 0x00];
-        let extents = parse_data_runlist(&runlist);
+        let extents = parse_data_runlist_checked(&runlist).expect("valid runlist");
         assert_eq!(extents, vec![(0x0400, 0x10), (0x0300, 0x08)]);
+
+        // Truncated runlist
+        assert!(matches!(
+            parse_data_runlist_checked(&[0x21, 0x10, 0x00]),
+            Err(MftError::MalformedRunlist { .. })
+        ));
+        // Unterminated runlist
+        assert!(matches!(
+            parse_data_runlist_checked(&[0x21, 0x10, 0x00, 0x04]),
+            Err(MftError::MalformedRunlist { .. })
+        ));
+        // Negative absolute LCN
+        assert!(matches!(
+            parse_data_runlist_checked(&[0x11, 0x04, 0xFE, 0x00]),
+            Err(MftError::MalformedRunlist { .. })
+        ));
+        // Zero-length run
+        assert!(matches!(
+            parse_data_runlist_checked(&[0x11, 0x00, 0x04, 0x00]),
+            Err(MftError::MalformedRunlist { .. })
+        ));
+    }
+
+    #[test]
+    fn fragmented_extents_report_complete_partial_and_truncated_reads() {
+        let mut ext0 = make_synthetic_mft_record("first.txt", 5, 100, false);
+        let mut ext1 = make_synthetic_mft_record("second.txt", 5, 200, false);
+        let mut slices: [&mut [u8]; 2] = [&mut ext0[..], &mut ext1[..]];
+        let ok_res = scan_mft_extent_buffers(&mut slices, &[1024, 1024], 1024, 512)
+            .expect("complete fragmented scan");
+        assert_eq!(ok_res.diagnostics.completeness, ScanCompleteness::Complete);
+        assert_eq!(ok_res.diagnostics.extents_processed, 2);
+        assert_eq!(ok_res.diagnostics.bytes_processed, 2048);
+        assert_eq!(ok_res.diagnostics.malformed_records, 0);
+        assert_eq!(ok_res.records.len(), 2);
+
+        // Truncated extent read must fail explicitly with TruncatedRead
+        let mut short_ext = vec![0u8; 512];
+        let mut trunc_slices: [&mut [u8]; 1] = [&mut short_ext[..]];
+        assert!(matches!(
+            scan_mft_extent_buffers(&mut trunc_slices, &[1024], 1024, 512),
+            Err(MftError::TruncatedRead {
+                expected_bytes: 1024,
+                actual_bytes: 512
+            })
+        ));
+
+        // Fragmented extent with 1 good record + 1 malformed record must be marked Partial
+        let mut mixed = make_synthetic_mft_record("good.rs", 5, 50, false);
+        let mut bad = vec![0u8; 1024];
+        bad[0..4].copy_from_slice(b"BAAD");
+        mixed.extend_from_slice(&bad);
+        let mut mixed_slices: [&mut [u8]; 1] = [&mut mixed[..]];
+        let partial = scan_mft_extent_buffers(&mut mixed_slices, &[2048], 1024, 512)
+            .expect("partial scan returns diagnostics");
+        assert_eq!(partial.diagnostics.completeness, ScanCompleteness::Partial);
+        assert_eq!(partial.diagnostics.malformed_records, 1);
+        assert_eq!(partial.records.len(), 1);
     }
 
     #[test]

@@ -268,3 +268,146 @@ fn extension_interner_and_default_snapshot_path() {
     assert!(snap.ends_with("file_index.bin"));
     assert!(snap.parent().is_some_and(|p| p.ends_with("Kanso")));
 }
+
+#[test]
+fn metadata_dependent_queries_never_serve_stale_usn_entries_as_current() {
+    use kanso_indexer::{EntryMetadata, IndexerError, MetadataProvider, VolumeSyncState};
+    use kanso_win32::UsnJournalCheckpoint;
+    use std::collections::HashMap;
+
+    struct StaticMeta(HashMap<String, EntryMetadata>);
+    impl MetadataProvider for StaticMeta {
+        fn fetch_metadata(&self, full_path: &str) -> Result<EntryMetadata, std::io::Error> {
+            self.0
+                .get(full_path)
+                .copied()
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "missing"))
+        }
+    }
+
+    let cp = UsnJournalCheckpoint {
+        journal_id: 42,
+        first_usn: 10,
+        next_usn: 100,
+    };
+    let mut idx = FileIndex::from_mft_records(
+        'C',
+        vec![RawFileRecord {
+            file_id: 100,
+            parent_id: NTFS_ROOT_RECORD_ID,
+            name: "report.bin".to_owned(),
+            size: 10_000,
+            mtime_unix_secs: 1_750_000_000,
+            flags: 0,
+        }],
+        Some(cp),
+    );
+
+    // Overwrite / truncate / extend / basic-info change / create without provider -> marked stale
+    let rep = idx
+        .apply_usn_handoff(
+            0,
+            cp,
+            &[
+                UsnChangeEvent {
+                    usn: 101,
+                    file_id: 100,
+                    parent_id: NTFS_ROOT_RECORD_ID,
+                    name: "report.bin".to_owned(),
+                    is_dir: false,
+                    flags: 0,
+                    reason: 0x04, // USN_REASON_DATA_TRUNCATION
+                    kind: UsnChangeKind::DataModified,
+                },
+                UsnChangeEvent {
+                    usn: 102,
+                    file_id: 101,
+                    parent_id: NTFS_ROOT_RECORD_ID,
+                    name: "fresh_new.bin".to_owned(),
+                    is_dir: false,
+                    flags: 0,
+                    reason: 0x100,
+                    kind: UsnChangeKind::Create,
+                },
+                UsnChangeEvent {
+                    usn: 103,
+                    file_id: 100,
+                    parent_id: NTFS_ROOT_RECORD_ID,
+                    name: "report.bin".to_owned(),
+                    is_dir: false,
+                    flags: 0,
+                    reason: 0x8000, // BASIC_INFO_CHANGE
+                    kind: UsnChangeKind::BasicInfoChange,
+                },
+            ],
+            105,
+            None,
+        )
+        .expect("handoff should succeed");
+    assert_eq!(rep.metadata_refresh_failures, 3);
+    assert_eq!(idx.stale_metadata_count(), 2);
+
+    // A size: query MUST NOT silently return the stale 10_000-byte value as current!
+    let mut session = SearchSession::new();
+    let stale_q = session.search(
+        &idx,
+        "size:>1kb",
+        SearchMode::Substring,
+        SortOrder::SizeDesc,
+        10,
+        None,
+    );
+    assert_eq!(stale_q.total_matches, 0);
+    assert_eq!(stale_q.stale_metadata_encountered, 2);
+
+    // Now supply live filesystem metadata via search_fresh: truncated file is 64B, new file is 8KB
+    let mut map = HashMap::new();
+    map.insert(
+        "C:\\report.bin".to_owned(),
+        EntryMetadata {
+            size: 64,
+            mtime_unix_secs: 1_760_000_000,
+            flags: None,
+        },
+    );
+    map.insert(
+        "C:\\fresh_new.bin".to_owned(),
+        EntryMetadata {
+            size: 8_192,
+            mtime_unix_secs: 1_760_000_050,
+            flags: None,
+        },
+    );
+    let provider = StaticMeta(map);
+    let fresh_q = session.search_fresh(
+        &mut idx,
+        "size:>1kb",
+        SearchMode::Substring,
+        SortOrder::SizeDesc,
+        10,
+        None,
+        &provider,
+    );
+    assert_eq!(fresh_q.stale_metadata_encountered, 0);
+    assert_eq!(fresh_q.total_matches, 1);
+    assert_eq!(fresh_q.results[0].name, "fresh_new.bin");
+    assert_eq!(fresh_q.results[0].size, 8_192);
+    assert!(!fresh_q.results[0].metadata_stale);
+
+    // Journal recreation (ID mismatch) must be rejected and transition volume to NeedsRescan
+    let recreated = UsnJournalCheckpoint {
+        journal_id: 9999,
+        first_usn: 0,
+        next_usn: 50,
+    };
+    assert!(matches!(
+        idx.apply_usn_handoff(0, recreated, &[], 50, Some(&provider)),
+        Err(IndexerError::JournalIdMismatch { expected: 42, actual: 9999 })
+    ));
+    assert_eq!(idx.volume_sync_state(0), Some(VolumeSyncState::NeedsRescan));
+    // Subsequent incremental sync stays disabled until rescan rebuilds the volume
+    assert!(matches!(
+        idx.apply_usn_handoff(0, recreated, &[], 60, Some(&provider)),
+        Err(IndexerError::IncrementalSyncDisabled { .. })
+    ));
+}

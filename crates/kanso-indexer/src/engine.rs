@@ -1,9 +1,12 @@
-//! High-level dual-mode indexing orchestrator (Raw `$MFT` / `FSCTL_ENUM_USN_DATA` /
-//! parallel unprivileged directory crawler + zero-registry `memmap2` snapshot persistence).
+//! High-level dual-mode indexing orchestrator (Raw `$MFT` via `ntfs-reader` /
+//! `FSCTL_ENUM_USN_DATA` via `usn-journal-rs` / parallel unprivileged `FindFirstFileExW` crawler +
+//! zero-registry `memmap2` + `blake3` crash-safe snapshot persistence).
 
+use crate::error::IndexerError;
 use crate::persistence::{load_snapshot_mmap, save_snapshot};
 use crate::store::FileIndex;
 use kanso_win32::{
+    CrawlCompleteness, CrawlDiagnostics, MftScanDiagnostics, ScanCompleteness,
     crawl_directory_parallel, is_process_elevated, logical_cpu_count, scan_volume_raw_mft,
     scan_volume_usn_enum,
 };
@@ -23,13 +26,17 @@ pub enum IndexerMode {
     ParallelCrawl,
 }
 
-/// Summary report emitted after indexing a drive or directory root.
+/// Summary report emitted after indexing a drive or directory root, including explicit
+/// completeness and backend diagnostics.
 #[derive(Clone, Debug)]
 pub struct IndexBuildInfo {
     pub backend_used: &'static str,
     pub elevated: bool,
     pub entries: usize,
     pub skipped_dirs: usize,
+    pub is_complete: bool,
+    pub mft_diagnostics: Option<MftScanDiagnostics>,
+    pub crawl_diagnostics: Option<CrawlDiagnostics>,
 }
 
 /// Returns `%LOCALAPPDATA%\Kanso\file_index.bin` (strictly non-registry user storage).
@@ -42,24 +49,36 @@ pub fn default_snapshot_path() -> PathBuf {
     }
 }
 
-/// Builds a [`FileIndex`] for a directory `root` using the parallel unprivileged crawler.
-pub fn index_directory(root: &Path, threads: Option<usize>) -> Result<(FileIndex, IndexBuildInfo), String> {
+/// Builds a [`FileIndex`] for a directory `root` using the parallel unprivileged crawler,
+/// returning explicit completeness and skip diagnostics.
+pub fn index_directory(
+    root: &Path,
+    threads: Option<usize>,
+) -> Result<(FileIndex, IndexBuildInfo), IndexerError> {
     let n = threads.unwrap_or_else(|| logical_cpu_count().clamp(2, 16));
     let tree = crawl_directory_parallel(root, n)?;
     let skipped = tree.skipped_dirs;
-    let index = FileIndex::from_crawled_tree(tree);
+    let crawl_diag = tree.diagnostics.clone();
+    let is_complete = crawl_diag.completeness() == CrawlCompleteness::Complete;
+    let index = FileIndex::try_from_crawled_tree(tree)?;
     let info = IndexBuildInfo {
         backend_used: "parallel-findfirstex-large-fetch",
         elevated: is_process_elevated(),
         entries: index.len(),
         skipped_dirs: skipped,
+        is_complete,
+        mft_diagnostics: None,
+        crawl_diagnostics: Some(crawl_diag),
     };
     Ok((index, info))
 }
 
 /// Builds a [`FileIndex`] for an entire Windows volume (`drive_letter` e.g. `'C'`) using
 /// the requested [`IndexerMode`].
-pub fn index_volume(drive_letter: char, mode: IndexerMode) -> Result<(FileIndex, IndexBuildInfo), String> {
+pub fn index_volume(
+    drive_letter: char,
+    mode: IndexerMode,
+) -> Result<(FileIndex, IndexBuildInfo), IndexerError> {
     let elevated = is_process_elevated();
     let use_mft = match mode {
         IndexerMode::RawMft => true,
@@ -68,31 +87,45 @@ pub fn index_volume(drive_letter: char, mode: IndexerMode) -> Result<(FileIndex,
     };
 
     if use_mft {
-        let (records, checkpoint) = scan_volume_raw_mft(drive_letter)?;
-        let index = FileIndex::from_mft_records(drive_letter, records, checkpoint);
+        let scan = scan_volume_raw_mft(drive_letter)?;
+        let diag = scan.diagnostics.clone();
+        let is_complete = diag.completeness == ScanCompleteness::Complete
+            && !scan.journal_invalidated_during_scan();
+        let backend_used = diag.backend.as_str();
+        let index = FileIndex::from_mft_scan_result(drive_letter, scan)?;
         let entries = index.len();
         return Ok((
             index,
             IndexBuildInfo {
-                backend_used: "raw-ntfs-mft-stream",
+                backend_used,
                 elevated,
                 entries,
                 skipped_dirs: 0,
+                is_complete,
+                mft_diagnostics: Some(diag),
+                crawl_diagnostics: None,
             },
         ));
     }
 
     if mode == IndexerMode::UsnEnum {
-        let (records, checkpoint) = scan_volume_usn_enum(drive_letter)?;
-        let index = FileIndex::from_mft_records(drive_letter, records, checkpoint);
+        let scan = scan_volume_usn_enum(drive_letter)?;
+        let diag = scan.diagnostics.clone();
+        let is_complete = diag.completeness == ScanCompleteness::Complete
+            && !scan.journal_invalidated_during_scan();
+        let backend_used = diag.backend.as_str();
+        let index = FileIndex::from_mft_scan_result(drive_letter, scan)?;
         let entries = index.len();
         return Ok((
             index,
             IndexBuildInfo {
-                backend_used: "fsctl-enum-usn-data",
+                backend_used,
                 elevated,
                 entries,
                 skipped_dirs: 0,
+                is_complete,
+                mft_diagnostics: Some(diag),
+                crawl_diagnostics: None,
             },
         ));
     }
@@ -101,12 +134,12 @@ pub fn index_volume(drive_letter: char, mode: IndexerMode) -> Result<(FileIndex,
     index_directory(&root, None)
 }
 
-/// Saves `index` to `path` and verifies `load_snapshot_mmap` round-trip.
+/// Saves `index` atomically to `path` via `tempfile` + `sync_all()` + `persist()`.
 pub fn persist_index(index: &FileIndex, path: &Path) -> std::io::Result<u64> {
     save_snapshot(index, path)
 }
 
-/// Loads a previously persisted index via `memmap2`.
+/// Loads and strictly validates a previously persisted `KIDX` v2 index via `memmap2`.
 pub fn load_persisted_index(path: &Path) -> std::io::Result<FileIndex> {
     load_snapshot_mmap(path)
 }

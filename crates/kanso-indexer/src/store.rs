@@ -3,16 +3,26 @@
 //! Splits **hot** search columns (`name_lower_slab`, `name_spans`, `sig_masks`) from **warm/cold**
 //! metadata (`parents`, `sizes`, `mtimes`, `flags`, `orig_refs`) with zero per-file heap
 //! allocations and lazy path reconstruction only for top-K displayed results.
+//!
+//! Coherence state modeling (`VolumeSyncState` — never silently pretending an incomplete or
+//! desynchronized index is in sync) is inspired by `mustafaahci/goz` (MIT).
 
+use crate::error::{IndexerError, PathResolveError};
 use crate::signature::compute_signature;
 use kanso_win32::{
-    CrawledTree, NTFS_ROOT_RECORD_ID, RECORD_FLAG_HIDDEN, RECORD_FLAG_IS_DIR, RECORD_FLAG_REPARSE,
-    RECORD_FLAG_SYSTEM, RawFileRecord, UsnChangeEvent, UsnChangeKind, UsnJournalCheckpoint,
+    CrawledTree, MftScanResult, NTFS_ROOT_RECORD_ID, RECORD_FLAG_HIDDEN, RECORD_FLAG_IS_DIR,
+    RECORD_FLAG_REPARSE, RECORD_FLAG_SYSTEM, RawFileRecord, ScanCompleteness, UsnChangeEvent,
+    UsnChangeKind, UsnJournalCheckpoint,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::mem::size_of;
+use std::time::UNIX_EPOCH;
 
+/// Sentinel parent slot for a volume or directory root entry.
 pub const ROOT_PARENT: u32 = u32::MAX;
+
+/// Maximum number of entries representable in a `FileIndex` (`u32::MAX` is reserved for `ROOT_PARENT`).
+pub const MAX_SLOT_COUNT: usize = u32::MAX as usize;
 
 pub const FLAG_IS_DIR: u16 = RECORD_FLAG_IS_DIR;
 pub const FLAG_HIDDEN: u16 = RECORD_FLAG_HIDDEN;
@@ -20,6 +30,60 @@ pub const FLAG_SYSTEM: u16 = RECORD_FLAG_SYSTEM;
 pub const FLAG_REPARSE: u16 = RECORD_FLAG_REPARSE;
 pub const FLAG_TOMBSTONE: u16 = 1 << 4;
 pub const FLAG_MIXED_CASE: u16 = 1 << 5;
+/// Entry metadata (`size`, `mtime`, or attributes) was invalidated by a USN event and has not
+/// yet been refreshed from the filesystem.
+pub const FLAG_METADATA_STALE: u16 = 1 << 6;
+
+/// Mask of all defined `FileIndex` entry flag bits (used for strict snapshot validation).
+pub const ALL_KNOWN_FLAGS: u16 = FLAG_IS_DIR
+    | FLAG_HIDDEN
+    | FLAG_SYSTEM
+    | FLAG_REPARSE
+    | FLAG_TOMBSTONE
+    | FLAG_MIXED_CASE
+    | FLAG_METADATA_STALE;
+
+/// USN reason bit constants used to recognize metadata-invalidating `Other` events.
+const USN_REASON_DATA_OVERWRITE: u32 = 0x0000_0001;
+const USN_REASON_DATA_EXTEND: u32 = 0x0000_0002;
+const USN_REASON_DATA_TRUNCATION: u32 = 0x0000_0004;
+const USN_REASON_FILE_CREATE: u32 = 0x0000_0100;
+const USN_REASON_BASIC_INFO_CHANGE: u32 = 0x0000_8000;
+const USN_REASON_HARD_LINK_CHANGE: u32 = 0x0001_0000;
+
+/// Explicit synchronization / coherence state of an indexed volume.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VolumeSyncState {
+    /// Complete scan + valid MFT mappings + journal checkpoint aligned.
+    #[default]
+    InSync = 0,
+    /// Incremental sync cannot be trusted (missing MFT mappings, journal wrapped/recreated,
+    /// or watcher overflowed) — a full rescan is required before advancing checkpoints.
+    NeedsRescan = 1,
+    /// Scan returned usable entries but was partial (e.g. skipped/corrupt records or fallback).
+    Partial = 2,
+    /// Volume has no active USN journal or is not tracked incrementally.
+    Offline = 3,
+}
+
+impl VolumeSyncState {
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::InSync),
+            1 => Some(Self::NeedsRescan),
+            2 => Some(Self::Partial),
+            3 => Some(Self::Offline),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
 
 /// Packed 8-byte hot slice descriptor into `name_lower_slab` + interned extension ID.
 #[repr(C)]
@@ -46,7 +110,73 @@ pub struct IndexedVolumeMeta {
     pub drive_letter: char,
     pub root_slot: u32,
     pub journal_id: u64,
+    pub first_usn: i64,
     pub last_usn: i64,
+    pub sync_state: VolumeSyncState,
+}
+
+/// Fresh filesystem metadata fetched when a USN event creates or modifies an entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EntryMetadata {
+    pub size: u64,
+    pub mtime_unix_secs: u32,
+    pub flags: Option<u16>,
+}
+
+/// Abstraction for refreshing entry metadata (size, mtime, attributes) from the filesystem or tests.
+pub trait MetadataProvider {
+    fn fetch_metadata(&self, full_path: &str) -> Result<EntryMetadata, std::io::Error>;
+}
+
+/// Production [`MetadataProvider`] backed by `std::fs::symlink_metadata` (never follows symlinks).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FsMetadataProvider;
+
+impl MetadataProvider for FsMetadataProvider {
+    fn fetch_metadata(&self, full_path: &str) -> Result<EntryMetadata, std::io::Error> {
+        let meta = std::fs::symlink_metadata(full_path)?;
+        let is_dir = meta.is_dir();
+        let size = if is_dir { 0 } else { meta.len() };
+        let mtime_unix_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs().min(u64::from(u32::MAX)) as u32);
+        Ok(EntryMetadata {
+            size,
+            mtime_unix_secs,
+            flags: None,
+        })
+    }
+}
+
+/// Diagnostic summary returned after applying a batch of USN change events.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UsnApplyReport {
+    pub applied_events: usize,
+    pub skipped_already_committed: usize,
+    pub queued_orphans: usize,
+    pub resolved_orphans: usize,
+    pub metadata_refreshed: usize,
+    pub metadata_refresh_failures: usize,
+}
+
+/// Diagnostic summary returned by [`FileIndex::refresh_stale_metadata`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MetadataRefreshReport {
+    pub refreshed: usize,
+    pub failed: usize,
+    pub remaining_stale: usize,
+}
+
+/// Saved state from a `RenameOld` USN record awaiting its paired `RenameNew` record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PendingRename {
+    pub old_slot: u32,
+    pub size: u64,
+    pub mtime: u32,
+    pub was_stale: bool,
+    pub is_dir: bool,
 }
 
 /// Exact in-memory byte accounting of all SoA slabs and lookup tables.
@@ -66,8 +196,8 @@ pub struct IndexMemoryBreakdown {
 /// Interned lowercase file extensions (`0` = no extension).
 #[derive(Clone, Debug)]
 pub struct ExtensionInterner {
-    pub names: Vec<String>,
-    pub map: FxHashMap<String, u16>,
+    pub(crate) names: Vec<String>,
+    pub(crate) map: FxHashMap<String, u16>,
 }
 
 impl Default for ExtensionInterner {
@@ -108,6 +238,12 @@ impl ExtensionInterner {
         }
     }
 
+    /// Read-only view of interned extension strings (`index == ext_id`).
+    #[must_use]
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
     #[must_use]
     pub fn heap_bytes(&self) -> usize {
         let vec_bytes = self.names.capacity() * size_of::<String>()
@@ -116,6 +252,55 @@ impl ExtensionInterner {
             + self.map.keys().map(String::capacity).sum::<usize>();
         vec_bytes + map_bytes
     }
+}
+
+/// Checked conversion of an entry count into a `u32` slot index (`ROOT_PARENT == u32::MAX` reserved).
+pub fn checked_slot_index(current_len: usize) -> Result<u32, IndexerError> {
+    if current_len >= ROOT_PARENT as usize {
+        return Err(IndexerError::CapacityExceeded {
+            field: "slot_index",
+            value: current_len,
+            max: (ROOT_PARENT - 1) as usize,
+        });
+    }
+    u32::try_from(current_len).map_err(|_| IndexerError::CapacityExceeded {
+        field: "slot_index",
+        value: current_len,
+        max: (ROOT_PARENT - 1) as usize,
+    })
+}
+
+/// Checked conversion of a slab start offset (`current_len`) verifying `current_len + add_bytes`
+/// fits within `u32::MAX`.
+pub fn checked_slab_offset(current_len: usize, add_bytes: usize) -> Result<u32, IndexerError> {
+    let end = current_len
+        .checked_add(add_bytes)
+        .ok_or(IndexerError::CapacityExceeded {
+            field: "name_slab_offset",
+            value: usize::MAX,
+            max: u32::MAX as usize,
+        })?;
+    if end > u32::MAX as usize {
+        return Err(IndexerError::CapacityExceeded {
+            field: "name_slab_offset",
+            value: end,
+            max: u32::MAX as usize,
+        });
+    }
+    u32::try_from(current_len).map_err(|_| IndexerError::CapacityExceeded {
+        field: "name_slab_offset",
+        value: current_len,
+        max: u32::MAX as usize,
+    })
+}
+
+/// Checked conversion of a filename byte length into `u16` (never silently clipping/wrapping).
+pub fn checked_name_len(byte_len: usize) -> Result<u16, IndexerError> {
+    u16::try_from(byte_len).map_err(|_| IndexerError::CapacityExceeded {
+        field: "name_byte_len",
+        value: byte_len,
+        max: u16::MAX as usize,
+    })
 }
 
 /// Extracts the lowercased extension slice from a lowercased filename (`is_dir` -> `""`).
@@ -134,29 +319,32 @@ pub fn extract_extension_lower(lower_name: &str, is_dir: bool) -> &str {
     }
 }
 
-/// Cache-friendly Structure-of-Arrays (SoA) file index.
+/// Cache-friendly Structure-of-Arrays (SoA) file index with encapsulated invariants.
 #[derive(Clone, Debug)]
 pub struct FileIndex {
     // Hot search arrays (36 B + variable name bytes per file)
-    pub name_lower_slab: Vec<u8>,
-    pub name_spans: Vec<NameSpan>,
-    pub sig_masks: Vec<u64>,
+    pub(crate) name_lower_slab: Vec<u8>,
+    pub(crate) name_spans: Vec<NameSpan>,
+    pub(crate) sig_masks: Vec<u64>,
 
     // Tree & cold metadata arrays
-    pub parents: Vec<u32>,
-    pub sizes: Vec<u64>,
-    pub mtimes: Vec<u32>,
-    pub flags: Vec<u16>,
+    pub(crate) parents: Vec<u32>,
+    pub(crate) sizes: Vec<u64>,
+    pub(crate) mtimes: Vec<u32>,
+    pub(crate) flags: Vec<u16>,
 
     // Sparse original-case strings (only for entries containing uppercase ASCII)
-    pub orig_refs: Vec<OrigNameRef>,
-    pub name_orig_slab: Vec<u8>,
+    pub(crate) orig_refs: Vec<OrigNameRef>,
+    pub(crate) name_orig_slab: Vec<u8>,
 
-    pub ext_table: ExtensionInterner,
-    pub volumes: Vec<IndexedVolumeMeta>,
-    pub mft_to_slot: Vec<FxHashMap<u64, u32>>,
-    pub version: u64,
-    pub tombstone_count: usize,
+    pub(crate) ext_table: ExtensionInterner,
+    pub(crate) volumes: Vec<IndexedVolumeMeta>,
+    pub(crate) mft_to_slot: Vec<FxHashMap<u64, u32>>,
+    pub(crate) pending_renames: Vec<FxHashMap<u64, PendingRename>>,
+    pub(crate) pending_orphans: Vec<Vec<UsnChangeEvent>>,
+    pub(crate) version: u64,
+    pub(crate) tombstone_count: usize,
+    pub(crate) stale_metadata_count: usize,
 }
 
 impl Default for FileIndex {
@@ -181,8 +369,11 @@ impl FileIndex {
             ext_table: ExtensionInterner::default(),
             volumes: Vec::new(),
             mft_to_slot: Vec::new(),
+            pending_renames: Vec::new(),
+            pending_orphans: Vec::new(),
             version: 1,
             tombstone_count: 0,
+            stale_metadata_count: 0,
         }
     }
 
@@ -201,8 +392,11 @@ impl FileIndex {
             ext_table: ExtensionInterner::default(),
             volumes: Vec::new(),
             mft_to_slot: Vec::new(),
+            pending_renames: Vec::new(),
+            pending_orphans: Vec::new(),
             version: 1,
             tombstone_count: 0,
+            stale_metadata_count: 0,
         }
     }
 
@@ -218,28 +412,237 @@ impl FileIndex {
         self.name_spans.is_empty()
     }
 
-    /// Appends a single file/directory entry into the SoA arenas and returns its dense `u32` slot.
-    pub fn push_entry(
+    #[inline]
+    #[must_use]
+    pub const fn version(&self) -> u64 {
+        self.version
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn tombstone_count(&self) -> usize {
+        self.tombstone_count
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn stale_metadata_count(&self) -> usize {
+        self.stale_metadata_count
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn volumes(&self) -> &[IndexedVolumeMeta] {
+        &self.volumes
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn ext_table(&self) -> &ExtensionInterner {
+        &self.ext_table
+    }
+
+    /// Returns whether `volume_idx` has a populated MFT file-ID-to-slot table suitable for
+    /// incremental USN replay.
+    #[must_use]
+    pub fn has_mft_mappings(&self, volume_idx: usize) -> bool {
+        self.mft_to_slot
+            .get(volume_idx)
+            .is_some_and(|m| !m.is_empty())
+    }
+
+    /// Returns the slot currently mapped to NTFS `file_id` on `volume_idx`, if known.
+    #[must_use]
+    pub fn slot_for_file_id(&self, volume_idx: usize, file_id: u64) -> Option<u32> {
+        self.mft_to_slot.get(volume_idx)?.get(&file_id).copied()
+    }
+
+    /// Returns the number of queued USN events whose parent directory has not yet been resolved.
+    #[must_use]
+    pub fn unresolved_orphan_count(&self, volume_idx: usize) -> usize {
+        self.pending_orphans.get(volume_idx).map_or(0, Vec::len)
+    }
+
+    /// Returns the explicit coherence state of `volume_idx`.
+    #[must_use]
+    pub fn volume_sync_state(&self, volume_idx: usize) -> Option<VolumeSyncState> {
+        self.volumes.get(volume_idx).map(|v| v.sync_state)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn entry_flags(&self, slot: u32) -> Option<u16> {
+        self.flags.get(slot as usize).copied()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn entry_size(&self, slot: u32) -> Option<u64> {
+        self.sizes.get(slot as usize).copied()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn entry_mtime(&self, slot: u32) -> Option<u32> {
+        self.mtimes.get(slot as usize).copied()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn entry_parent(&self, slot: u32) -> Option<u32> {
+        self.parents.get(slot as usize).copied()
+    }
+
+    /// Validates all internal SoA array lengths, UTF-8 spans, extension IDs, parent bounds,
+    /// cycle freedom, volume root slots, MFT mapping bounds, and flag counters.
+    pub fn validate_invariants(&self) -> Result<(), String> {
+        let n = self.name_spans.len();
+        if self.sig_masks.len() != n
+            || self.parents.len() != n
+            || self.sizes.len() != n
+            || self.mtimes.len() != n
+            || self.flags.len() != n
+        {
+            return Err("parallel SoA column lengths diverge".to_owned());
+        }
+
+        let ext_len = self.ext_table.names.len();
+        if ext_len == 0 {
+            return Err("ext_table missing sentinel 0 entry".to_owned());
+        }
+
+        let mut tombstones = 0usize;
+        let mut stale = 0usize;
+        for i in 0..n {
+            let f = self.flags[i];
+            if (f & !ALL_KNOWN_FLAGS) != 0 {
+                return Err(format!("slot {i} has unknown flag bits {f:#x}"));
+            }
+            if (f & FLAG_TOMBSTONE) != 0 {
+                tombstones += 1;
+            } else if (f & FLAG_METADATA_STALE) != 0 {
+                stale += 1;
+            }
+
+            let span = self.name_spans[i];
+            let start = span.offset as usize;
+            let end = start
+                .checked_add(span.len as usize)
+                .ok_or_else(|| format!("slot {i} lower span offset overflow"))?;
+            if end > self.name_lower_slab.len() {
+                return Err(format!("slot {i} lower span out of bounds"));
+            }
+            if std::str::from_utf8(&self.name_lower_slab[start..end]).is_err() {
+                return Err(format!("slot {i} lower name is not valid UTF-8"));
+            }
+            if (span.ext_id as usize) >= ext_len {
+                return Err(format!("slot {i} ext_id {} out of range", span.ext_id));
+            }
+
+            let parent = self.parents[i];
+            if parent != ROOT_PARENT && (parent as usize) >= n {
+                return Err(format!("slot {i} parent {parent} out of bounds (len {n})"));
+            }
+            if parent == i as u32 {
+                return Err(format!("slot {i} self-parent cycle"));
+            }
+        }
+
+        if tombstones != self.tombstone_count {
+            return Err(format!(
+                "tombstone_count mismatch: stored {}, actual {tombstones}",
+                self.tombstone_count
+            ));
+        }
+        if stale != self.stale_metadata_count {
+            return Err(format!(
+                "stale_metadata_count mismatch: stored {}, actual {stale}",
+                self.stale_metadata_count
+            ));
+        }
+
+        let mut prev_orig_slot: Option<u32> = None;
+        for r in &self.orig_refs {
+            if (r.slot as usize) >= n {
+                return Err(format!("orig_ref slot {} out of bounds", r.slot));
+            }
+            if let Some(prev) = prev_orig_slot {
+                if r.slot <= prev {
+                    return Err("orig_refs is not strictly sorted by slot".to_owned());
+                }
+            }
+            prev_orig_slot = Some(r.slot);
+            let start = r.offset as usize;
+            let end = start
+                .checked_add(r.len as usize)
+                .ok_or_else(|| "orig_ref offset overflow".to_owned())?;
+            if end > self.name_orig_slab.len() {
+                return Err(format!("orig_ref slot {} out of orig slab bounds", r.slot));
+            }
+            if std::str::from_utf8(&self.name_orig_slab[start..end]).is_err() {
+                return Err(format!("orig_ref slot {} invalid UTF-8", r.slot));
+            }
+        }
+
+        if self.volumes.len() != self.mft_to_slot.len()
+            || self.volumes.len() != self.pending_renames.len()
+            || self.volumes.len() != self.pending_orphans.len()
+        {
+            return Err("volume metadata tables length mismatch".to_owned());
+        }
+
+        for (vi, vol) in self.volumes.iter().enumerate() {
+            if (vol.root_slot as usize) >= n {
+                return Err(format!("volume {vi} root_slot {} out of bounds", vol.root_slot));
+            }
+            if self.parents[vol.root_slot as usize] != ROOT_PARENT {
+                return Err(format!(
+                    "volume {vi} root_slot {} does not have ROOT_PARENT",
+                    vol.root_slot
+                ));
+            }
+            for (&_fid, &slot) in &self.mft_to_slot[vi] {
+                if (slot as usize) >= n {
+                    return Err(format!("volume {vi} mft_to_slot entry {slot} out of bounds"));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Checked insertion of a single file/directory entry into the SoA arenas.
+    ///
+    /// Validates slot capacity, name length, and slab offset bounds **before** mutating any
+    /// parallel array so capacity failure leaves the index completely unchanged.
+    pub fn try_push_entry(
         &mut self,
         parent: u32,
         name: &str,
         size: u64,
         mtime_unix_secs: u32,
         base_flags: u16,
-    ) -> u32 {
-        let slot = self.name_spans.len() as u32;
+    ) -> Result<u32, IndexerError> {
+        let slot = checked_slot_index(self.name_spans.len())?;
+        let name_bytes = name.as_bytes();
+        let name_len = checked_name_len(name_bytes.len())?;
+        let lower_offset =
+            checked_slab_offset(self.name_lower_slab.len(), name_bytes.len() + 1)?;
+        let has_upper = name_bytes.iter().any(u8::is_ascii_uppercase);
+        let orig_offset = if has_upper {
+            Some(checked_slab_offset(
+                self.name_orig_slab.len(),
+                name_bytes.len(),
+            )?)
+        } else {
+            None
+        };
+
         let is_dir = (base_flags & FLAG_IS_DIR) != 0;
 
-        let lower_offset = self.name_lower_slab.len() as u32;
-        let mut has_upper = false;
-        let name_bytes = name.as_bytes();
-        let clipped_len = name_bytes.len().min(u16::MAX as usize - 1);
-        let clipped_bytes = &name_bytes[..clipped_len];
-
-        self.name_lower_slab.reserve(clipped_len + 1);
-        for &b in clipped_bytes {
+        self.name_lower_slab.reserve(name_bytes.len() + 1);
+        for &b in name_bytes {
             if b.is_ascii_uppercase() {
-                has_upper = true;
                 self.name_lower_slab.push(b + 32);
             } else {
                 self.name_lower_slab.push(b);
@@ -252,25 +655,31 @@ impl FileIndex {
             let ext = extract_extension_lower(lower_str, is_dir);
             self.ext_table.intern(ext)
         };
-        // NUL terminator keeps each entry cleanly delimited inside the contiguous slab.
         self.name_lower_slab.push(0);
 
-        let mut flags = base_flags;
-        if has_upper {
+        let mut flags = base_flags & ALL_KNOWN_FLAGS;
+        if let Some(orig_off) = orig_offset {
             flags |= FLAG_MIXED_CASE;
-            let orig_offset = self.name_orig_slab.len() as u32;
-            self.name_orig_slab.extend_from_slice(clipped_bytes);
+            self.name_orig_slab.extend_from_slice(name_bytes);
             self.orig_refs.push(OrigNameRef {
                 slot,
-                offset: orig_offset,
-                len: clipped_len as u16,
+                offset: orig_off,
+                len: name_len,
                 _pad: 0,
             });
+        } else {
+            flags &= !FLAG_MIXED_CASE;
+        }
+
+        if (flags & FLAG_TOMBSTONE) != 0 {
+            self.tombstone_count += 1;
+        } else if (flags & FLAG_METADATA_STALE) != 0 {
+            self.stale_metadata_count += 1;
         }
 
         self.name_spans.push(NameSpan {
             offset: lower_offset,
-            len: clipped_len as u16,
+            len: name_len,
             ext_id,
         });
         self.sig_masks.push(sig);
@@ -279,7 +688,7 @@ impl FileIndex {
         self.mtimes.push(mtime_unix_secs);
         self.flags.push(flags);
 
-        slot
+        Ok(slot)
     }
 
     /// Returns the lowercased UTF-8 filename slice for `slot`.
@@ -299,7 +708,8 @@ impl FileIndex {
             if let Ok(pos) = self.orig_refs.binary_search_by_key(&slot, |r| r.slot) {
                 let r = self.orig_refs[pos];
                 let start = r.offset as usize;
-                if let Ok(s) = std::str::from_utf8(&self.name_orig_slab[start..start + r.len as usize])
+                if let Ok(s) =
+                    std::str::from_utf8(&self.name_orig_slab[start..start + r.len as usize])
                 {
                     return s;
                 }
@@ -308,45 +718,218 @@ impl FileIndex {
         std::str::from_utf8(self.lower_name_bytes(slot)).unwrap_or("")
     }
 
-    /// Lazily reconstructs the full Windows path for `slot` into `out` (called only for top-K hits).
-    pub fn resolve_path(&self, slot: u32, out: &mut String) {
+    /// Lazily reconstructs the complete Windows path for `slot` into `out` with **no silent
+    /// depth truncation**, rejecting out-of-bounds parents and parent cycles explicitly.
+    pub fn try_resolve_path(&self, slot: u32, out: &mut String) -> Result<(), PathResolveError> {
         out.clear();
-        let mut chain: [u32; 64] = [0; 64];
+        let n = self.parents.len();
+        if (slot as usize) >= n {
+            return Err(PathResolveError::SlotOutOfBounds { slot, len: n });
+        }
+
+        // Fast zero-allocation stack path for typical trees (<= 64 levels); spills to a dynamic
+        // Vec + FxHashSet automatically for arbitrary deep hierarchies (> 64 levels).
+        let mut stack_chain: [u32; 64] = [0; 64];
         let mut depth = 0usize;
         let mut cur = slot;
 
-        while (cur as usize) < self.parents.len() && depth < chain.len() {
-            chain[depth] = cur;
+        while depth < stack_chain.len() {
+            if stack_chain[..depth].contains(&cur) {
+                return Err(PathResolveError::ParentCycleDetected { slot });
+            }
+            stack_chain[depth] = cur;
             depth += 1;
+
             let parent = self.parents[cur as usize];
-            if parent == ROOT_PARENT || parent == cur {
-                break;
+            if parent == ROOT_PARENT {
+                for i in (0..depth).rev() {
+                    if i + 1 < depth {
+                        out.push('\\');
+                    }
+                    out.push_str(self.display_name(stack_chain[i]));
+                }
+                return Ok(());
+            }
+            if (parent as usize) >= n {
+                return Err(PathResolveError::InvalidParentReference {
+                    slot: cur,
+                    parent,
+                    len: n,
+                });
             }
             cur = parent;
         }
 
-        for i in (0..depth).rev() {
-            if i + 1 < depth {
+        // Spill to dynamic ancestry chain + visited set for depths > 64.
+        let mut dyn_chain = Vec::with_capacity(128);
+        let mut visited: FxHashSet<u32> = FxHashSet::default();
+        visited.reserve(128);
+        for &s in &stack_chain {
+            dyn_chain.push(s);
+            visited.insert(s);
+        }
+
+        loop {
+            if !visited.insert(cur) {
+                return Err(PathResolveError::ParentCycleDetected { slot });
+            }
+            dyn_chain.push(cur);
+
+            let parent = self.parents[cur as usize];
+            if parent == ROOT_PARENT {
+                break;
+            }
+            if (parent as usize) >= n {
+                return Err(PathResolveError::InvalidParentReference {
+                    slot: cur,
+                    parent,
+                    len: n,
+                });
+            }
+            cur = parent;
+        }
+
+        for i in (0..dyn_chain.len()).rev() {
+            if i + 1 < dyn_chain.len() {
                 out.push('\\');
             }
-            out.push_str(self.display_name(chain[i]));
+            out.push_str(self.display_name(dyn_chain[i]));
+        }
+        Ok(())
+    }
+
+    /// Reconstructs the complete path into `out`, returning `true` on success or `false` (leaving
+    /// `out` empty) if the slot/parent chain is invalid or cyclic. Never silently truncates.
+    pub fn resolve_path(&self, slot: u32, out: &mut String) -> bool {
+        if self.try_resolve_path(slot, out).is_ok() {
+            true
+        } else {
+            out.clear();
+            false
         }
     }
 
-    /// Builds a [`FileIndex`] from a [`CrawledTree`] in a single zero-overhead pass.
-    #[must_use]
-    pub fn from_crawled_tree(tree: CrawledTree) -> Self {
+    /// Builds a [`FileIndex`] from a [`CrawledTree`] with checked slot/offset conversions.
+    pub fn try_from_crawled_tree(tree: CrawledTree) -> Result<Self, IndexerError> {
         let mut index = Self::with_capacity(tree.entries.len(), 22);
         for entry in tree.entries {
-            index.push_entry(
+            index.try_push_entry(
                 entry.parent_slot,
                 &entry.name,
                 entry.size,
                 entry.mtime_unix_secs,
                 entry.flags,
-            );
+            )?;
         }
-        index
+        debug_assert!(index.validate_invariants().is_ok());
+        Ok(index)
+    }
+
+    /// Builds a [`FileIndex`] from a [`CrawledTree`].
+    #[must_use]
+    pub fn from_crawled_tree(tree: CrawledTree) -> Self {
+        Self::try_from_crawled_tree(tree).expect("crawled tree exceeded u32 index capacity")
+    }
+
+    /// Builds a [`FileIndex`] from a full [`MftScanResult`], preserving pre-scan USN checkpoint
+    /// handoff semantics and explicit [`VolumeSyncState`] diagnostics.
+    pub fn from_mft_scan_result(
+        drive_letter: char,
+        scan: MftScanResult,
+    ) -> Result<Self, IndexerError> {
+        let invalidated = scan.journal_invalidated_during_scan();
+        let checkpoint = scan.handoff_checkpoint();
+        let sync_state = if invalidated {
+            VolumeSyncState::NeedsRescan
+        } else if checkpoint.is_none() {
+            if scan.diagnostics.completeness == ScanCompleteness::Complete {
+                VolumeSyncState::Offline
+            } else {
+                VolumeSyncState::Partial
+            }
+        } else if scan.diagnostics.completeness == ScanCompleteness::Complete {
+            VolumeSyncState::InSync
+        } else {
+            VolumeSyncState::Partial
+        };
+
+        let mut index = Self::new();
+        index.try_add_mft_volume(drive_letter, scan.records, checkpoint, sync_state)?;
+        Ok(index)
+    }
+
+    /// Appends an NTFS volume (records + optional USN checkpoint) into this index (multi-volume safe).
+    pub fn try_add_mft_volume(
+        &mut self,
+        drive_letter: char,
+        records: Vec<RawFileRecord>,
+        checkpoint: Option<UsnJournalCheckpoint>,
+        sync_state: VolumeSyncState,
+    ) -> Result<usize, IndexerError> {
+        let drive = drive_letter.to_ascii_uppercase();
+        let root_name = format!("{drive}:");
+        let root_slot = self.try_push_entry(ROOT_PARENT, &root_name, 0, 0, FLAG_IS_DIR)?;
+
+        let mut id_map: FxHashMap<u64, u32> = FxHashMap::default();
+        id_map.reserve(records.len() + 1);
+        id_map.insert(NTFS_ROOT_RECORD_ID, root_slot);
+
+        let mut inserted_slots: Vec<(u32, u64)> = Vec::with_capacity(records.len());
+
+        for rec in &records {
+            if rec.file_id == NTFS_ROOT_RECORD_ID && rec.name == "." {
+                continue;
+            }
+            let slot = self.try_push_entry(
+                root_slot,
+                &rec.name,
+                rec.size,
+                rec.mtime_unix_secs,
+                rec.flags,
+            )?;
+            id_map.insert(rec.file_id, slot);
+            inserted_slots.push((slot, rec.parent_id));
+        }
+
+        // Second pass resolves dense `u32` parent links now that all directories exist in `id_map`.
+        // Any entry whose parent is genuinely absent in the MFT snapshot is marked tombstoned rather
+        // than silently mis-attached to the volume root, and volume state becomes Partial if any occur.
+        let mut had_missing_parent = false;
+        for (slot, parent_fid) in inserted_slots {
+            if let Some(&parent_slot) = id_map.get(&parent_fid) {
+                self.parents[slot as usize] = parent_slot;
+            } else if parent_fid == NTFS_ROOT_RECORD_ID {
+                self.parents[slot as usize] = root_slot;
+            } else {
+                had_missing_parent = true;
+                self.parents[slot as usize] = root_slot;
+                self.mark_tombstone_slot(slot);
+            }
+        }
+
+        let final_state = if had_missing_parent && sync_state == VolumeSyncState::InSync {
+            VolumeSyncState::Partial
+        } else {
+            sync_state
+        };
+
+        let (journal_id, first_usn, last_usn) = checkpoint
+            .map_or((0, 0, 0), |c| (c.journal_id, c.first_usn, c.next_usn));
+        let vol_idx = self.volumes.len();
+        self.volumes.push(IndexedVolumeMeta {
+            drive_letter: drive,
+            root_slot,
+            journal_id,
+            first_usn,
+            last_usn,
+            sync_state: final_state,
+        });
+        self.mft_to_slot.push(id_map);
+        self.pending_renames.push(FxHashMap::default());
+        self.pending_orphans.push(Vec::new());
+        self.version = self.version.wrapping_add(1);
+        debug_assert!(self.validate_invariants().is_ok());
+        Ok(vol_idx)
     }
 
     /// Builds a [`FileIndex`] from raw NTFS `$MFT` or `FSCTL_ENUM_USN_DATA` records.
@@ -357,144 +940,546 @@ impl FileIndex {
         checkpoint: Option<UsnJournalCheckpoint>,
     ) -> Self {
         let mut index = Self::with_capacity(records.len() + 1, 22);
-        let root_name = format!("{}:", drive_letter.to_ascii_uppercase());
-        let root_slot = index.push_entry(ROOT_PARENT, &root_name, 0, 0, FLAG_IS_DIR);
-
-        let mut id_map: FxHashMap<u64, u32> = FxHashMap::default();
-        id_map.reserve(records.len());
-        id_map.insert(NTFS_ROOT_RECORD_ID, root_slot);
-
-        let mut parent_mft_ids = Vec::with_capacity(records.len() + 1);
-        parent_mft_ids.push(u64::MAX);
-
-        for rec in &records {
-            if rec.file_id == NTFS_ROOT_RECORD_ID && rec.name == "." {
-                continue;
-            }
-            let slot = index.push_entry(
-                root_slot,
-                &rec.name,
-                rec.size,
-                rec.mtime_unix_secs,
-                rec.flags,
-            );
-            id_map.insert(rec.file_id, slot);
-            parent_mft_ids.push(rec.parent_id);
-        }
-
-        // Second pass resolves dense `u32` parent links now that all directories exist in `id_map`.
-        for (slot, &parent_fid) in parent_mft_ids.iter().enumerate().skip(1) {
-            if let Some(&parent_slot) = id_map.get(&parent_fid) {
-                index.parents[slot] = parent_slot;
-            } else {
-                index.parents[slot] = root_slot;
-            }
-        }
-
-        let (journal_id, last_usn) = checkpoint.map_or((0, 0), |c| (c.journal_id, c.next_usn));
-        index.volumes.push(IndexedVolumeMeta {
-            drive_letter: drive_letter.to_ascii_uppercase(),
-            root_slot,
-            journal_id,
-            last_usn,
-        });
-        index.mft_to_slot.push(id_map);
+        let sync_state = if checkpoint.is_some() {
+            VolumeSyncState::InSync
+        } else {
+            VolumeSyncState::Offline
+        };
+        index
+            .try_add_mft_volume(drive_letter, records, checkpoint, sync_state)
+            .expect("MFT records exceeded u32 index capacity");
         index
     }
 
-    /// Applies incremental NTFS `$UsnJrnl` change events in O(1) per record.
-    pub fn apply_usn_events(&mut self, volume_idx: usize, events: &[UsnChangeEvent]) {
-        if volume_idx >= self.volumes.len() || events.is_empty() {
-            return;
-        }
-        let root_slot = self.volumes[volume_idx].root_slot;
-
-        for ev in events {
-            match ev.kind {
-                UsnChangeKind::Delete | UsnChangeKind::RenameOld => {
-                    if let Some(&slot) = self.mft_to_slot[volume_idx].get(&ev.file_id) {
-                        if (self.flags[slot as usize] & FLAG_TOMBSTONE) == 0 {
-                            self.flags[slot as usize] |= FLAG_TOMBSTONE;
-                            self.tombstone_count += 1;
-                        }
-                    }
-                }
-                UsnChangeKind::Create | UsnChangeKind::RenameNew => {
-                    if let Some(&old_slot) = self.mft_to_slot[volume_idx].get(&ev.file_id) {
-                        if (self.flags[old_slot as usize] & FLAG_TOMBSTONE) == 0 {
-                            self.flags[old_slot as usize] |= FLAG_TOMBSTONE;
-                            self.tombstone_count += 1;
-                        }
-                    }
-                    let parent_slot = self.mft_to_slot[volume_idx]
-                        .get(&ev.parent_id)
-                        .copied()
-                        .unwrap_or(root_slot);
-                    let new_slot = self.push_entry(parent_slot, &ev.name, 0, 0, ev.flags);
-                    self.mft_to_slot[volume_idx].insert(ev.file_id, new_slot);
-                }
-                UsnChangeKind::DataModified | UsnChangeKind::BasicInfoChange | UsnChangeKind::Other => {
-                    // Metadata stays valid; size refreshes lazily if inspected.
-                }
+    fn mark_tombstone_slot(&mut self, slot: u32) {
+        let idx = slot as usize;
+        if (self.flags[idx] & FLAG_TOMBSTONE) == 0 {
+            if (self.flags[idx] & FLAG_METADATA_STALE) != 0 {
+                self.flags[idx] &= !FLAG_METADATA_STALE;
+                self.stale_metadata_count = self.stale_metadata_count.saturating_sub(1);
             }
-            if ev.usn > self.volumes[volume_idx].last_usn {
-                self.volumes[volume_idx].last_usn = ev.usn;
-            }
+            self.flags[idx] |= FLAG_TOMBSTONE;
+            self.tombstone_count += 1;
         }
-        self.version = self.version.wrapping_add(1);
     }
 
-    /// Reclaims tombstone slots when deleted entries accumulate.
+    fn mark_stale_slot(&mut self, slot: u32) {
+        let idx = slot as usize;
+        if (self.flags[idx] & FLAG_TOMBSTONE) == 0 && (self.flags[idx] & FLAG_METADATA_STALE) == 0 {
+            self.flags[idx] |= FLAG_METADATA_STALE;
+            self.stale_metadata_count += 1;
+        }
+    }
+
+    fn clear_stale_slot(&mut self, slot: u32) {
+        let idx = slot as usize;
+        if (self.flags[idx] & FLAG_METADATA_STALE) != 0 {
+            self.flags[idx] &= !FLAG_METADATA_STALE;
+            self.stale_metadata_count = self.stale_metadata_count.saturating_sub(1);
+        }
+    }
+
+    fn refresh_slot_metadata(
+        &mut self,
+        slot: u32,
+        provider: Option<&dyn MetadataProvider>,
+        path_buf: &mut String,
+    ) -> bool {
+        let Some(prov) = provider else {
+            self.mark_stale_slot(slot);
+            return false;
+        };
+        if self.try_resolve_path(slot, path_buf).is_err() {
+            self.mark_stale_slot(slot);
+            return false;
+        }
+        match prov.fetch_metadata(path_buf) {
+            Ok(meta) => {
+                let idx = slot as usize;
+                self.sizes[idx] = meta.size;
+                self.mtimes[idx] = meta.mtime_unix_secs;
+                if let Some(attr_flags) = meta.flags {
+                    let preserved = self.flags[idx] & (FLAG_TOMBSTONE | FLAG_MIXED_CASE);
+                    let safe_attrs = attr_flags & (FLAG_IS_DIR | FLAG_HIDDEN | FLAG_SYSTEM | FLAG_REPARSE);
+                    self.flags[idx] = preserved | safe_attrs;
+                }
+                self.clear_stale_slot(slot);
+                true
+            }
+            Err(_) => {
+                self.mark_stale_slot(slot);
+                false
+            }
+        }
+    }
+
+    fn reparent_children(&mut self, old_parent_slot: u32, new_parent_slot: u32) {
+        for i in 0..self.parents.len() {
+            if self.parents[i] == old_parent_slot && (self.flags[i] & FLAG_TOMBSTONE) == 0 {
+                self.parents[i] = new_parent_slot;
+            }
+        }
+    }
+
+    fn apply_single_usn_event(
+        &mut self,
+        volume_idx: usize,
+        ev: &UsnChangeEvent,
+        provider: Option<&dyn MetadataProvider>,
+        path_buf: &mut String,
+        report: &mut UsnApplyReport,
+        allow_queue_orphan: bool,
+    ) -> Result<bool, IndexerError> {
+        let root_slot = self.volumes[volume_idx].root_slot;
+
+        match ev.kind {
+            UsnChangeKind::Delete => {
+                if let Some(&slot) = self.mft_to_slot[volume_idx].get(&ev.file_id) {
+                    self.mark_tombstone_slot(slot);
+                    self.mft_to_slot[volume_idx].remove(&ev.file_id);
+                }
+                self.pending_renames[volume_idx].remove(&ev.file_id);
+                // Drop any queued orphan for the deleted file_id.
+                self.pending_orphans[volume_idx].retain(|o| o.file_id != ev.file_id);
+                Ok(true)
+            }
+            UsnChangeKind::RenameOld => {
+                if let Some(&old_slot) = self.mft_to_slot[volume_idx].get(&ev.file_id) {
+                    let idx = old_slot as usize;
+                    let saved = PendingRename {
+                        old_slot,
+                        size: self.sizes[idx],
+                        mtime: self.mtimes[idx],
+                        was_stale: (self.flags[idx] & FLAG_METADATA_STALE) != 0,
+                        is_dir: (self.flags[idx] & FLAG_IS_DIR) != 0,
+                    };
+                    self.pending_renames[volume_idx].insert(ev.file_id, saved);
+                    self.mark_tombstone_slot(old_slot);
+                }
+                Ok(true)
+            }
+            UsnChangeKind::Create | UsnChangeKind::RenameNew => {
+                // Distinguish genuine root-level entries from unresolved parents.
+                let parent_slot = if ev.parent_id == NTFS_ROOT_RECORD_ID {
+                    Some(root_slot)
+                } else {
+                    self.mft_to_slot[volume_idx].get(&ev.parent_id).copied()
+                };
+
+                let Some(resolved_parent) = parent_slot else {
+                    if allow_queue_orphan {
+                        self.pending_orphans[volume_idx].push(ev.clone());
+                        report.queued_orphans += 1;
+                    }
+                    return Ok(false);
+                };
+
+                let paired_rename = if ev.kind == UsnChangeKind::RenameNew {
+                    self.pending_renames[volume_idx].remove(&ev.file_id)
+                } else {
+                    None
+                };
+
+                // Preserve existing slot metadata if the file_id was already present (e.g. unpaired RenameNew).
+                let existing_slot = self.mft_to_slot[volume_idx].get(&ev.file_id).copied();
+                let (init_size, init_mtime, mut init_flags, old_slot_to_reparent) =
+                    if let Some(pr) = paired_rename {
+                        let f = if pr.was_stale {
+                            ev.flags | FLAG_METADATA_STALE
+                        } else {
+                            ev.flags
+                        };
+                        (pr.size, pr.mtime, f, Some((pr.old_slot, pr.is_dir)))
+                    } else if let Some(old_slot) = existing_slot {
+                        let idx = old_slot as usize;
+                        let is_dir = (self.flags[idx] & FLAG_IS_DIR) != 0;
+                        let sz = self.sizes[idx];
+                        let mt = self.mtimes[idx];
+                        let stale = (self.flags[idx] & FLAG_METADATA_STALE) != 0;
+                        self.mark_tombstone_slot(old_slot);
+                        let f = if stale || ev.kind == UsnChangeKind::Create {
+                            ev.flags | FLAG_METADATA_STALE
+                        } else {
+                            ev.flags
+                        };
+                        (sz, mt, f, Some((old_slot, is_dir)))
+                    } else {
+                        // Brand-new entry: never leave silent zero-valued metadata marked current!
+                        (0, 0, ev.flags | FLAG_METADATA_STALE, None)
+                    };
+
+                if ev.is_dir {
+                    init_flags |= FLAG_IS_DIR;
+                }
+
+                let new_slot = self.try_push_entry(
+                    resolved_parent,
+                    &ev.name,
+                    init_size,
+                    init_mtime,
+                    init_flags,
+                )?;
+                self.mft_to_slot[volume_idx].insert(ev.file_id, new_slot);
+
+                // If a directory was renamed/moved, re-parent its live children to `new_slot`!
+                if let Some((old_slot, true)) = old_slot_to_reparent {
+                    self.reparent_children(old_slot, new_slot);
+                }
+
+                // Refresh metadata immediately if stale or Create (when a MetadataProvider is present).
+                if (self.flags[new_slot as usize] & FLAG_METADATA_STALE) != 0 {
+                    if self.refresh_slot_metadata(new_slot, provider, path_buf) {
+                        report.metadata_refreshed += 1;
+                    } else {
+                        report.metadata_refresh_failures += 1;
+                    }
+                }
+
+                Ok(true)
+            }
+            UsnChangeKind::DataModified | UsnChangeKind::BasicInfoChange => {
+                if let Some(&slot) = self.mft_to_slot[volume_idx].get(&ev.file_id) {
+                    if (self.flags[slot as usize] & FLAG_TOMBSTONE) == 0 {
+                        if self.refresh_slot_metadata(slot, provider, path_buf) {
+                            report.metadata_refreshed += 1;
+                        } else {
+                            report.metadata_refresh_failures += 1;
+                        }
+                    }
+                }
+                Ok(true)
+            }
+            UsnChangeKind::Other => {
+                let invalidates_meta = (ev.reason
+                    & (USN_REASON_DATA_OVERWRITE
+                        | USN_REASON_DATA_EXTEND
+                        | USN_REASON_DATA_TRUNCATION
+                        | USN_REASON_FILE_CREATE
+                        | USN_REASON_BASIC_INFO_CHANGE
+                        | USN_REASON_HARD_LINK_CHANGE))
+                    != 0;
+                if invalidates_meta {
+                    if let Some(&slot) = self.mft_to_slot[volume_idx].get(&ev.file_id) {
+                        if (self.flags[slot as usize] & FLAG_TOMBSTONE) == 0 {
+                            if self.refresh_slot_metadata(slot, provider, path_buf) {
+                                report.metadata_refreshed += 1;
+                            } else {
+                                report.metadata_refresh_failures += 1;
+                            }
+                        }
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    fn drain_resolvable_orphans(
+        &mut self,
+        volume_idx: usize,
+        provider: Option<&dyn MetadataProvider>,
+        path_buf: &mut String,
+        report: &mut UsnApplyReport,
+    ) -> Result<(), IndexerError> {
+        loop {
+            if self.pending_orphans[volume_idx].is_empty() {
+                break;
+            }
+            let queued = std::mem::take(&mut self.pending_orphans[volume_idx]);
+            let mut still_pending = Vec::new();
+            let mut progress = false;
+
+            for ev in queued {
+                if self.apply_single_usn_event(
+                    volume_idx,
+                    &ev,
+                    provider,
+                    path_buf,
+                    report,
+                    false,
+                )? {
+                    report.resolved_orphans += 1;
+                    progress = true;
+                } else {
+                    still_pending.push(ev);
+                }
+            }
+            self.pending_orphans[volume_idx] = still_pending;
+            if !progress {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates journal identity and USN continuity before replaying incremental events,
+    /// ensuring lossless scan-to-USN handoff and advancing the checkpoint **only** after commit.
+    pub fn apply_usn_handoff(
+        &mut self,
+        volume_idx: usize,
+        live_journal: UsnJournalCheckpoint,
+        events: &[UsnChangeEvent],
+        commit_next_usn: i64,
+        provider: Option<&dyn MetadataProvider>,
+    ) -> Result<UsnApplyReport, IndexerError> {
+        let Some(vol) = self.volumes.get(volume_idx) else {
+            return Err(IndexerError::InvalidVolumeIndex {
+                volume_idx,
+                count: self.volumes.len(),
+            });
+        };
+        let drive = vol.drive_letter;
+        if vol.sync_state == VolumeSyncState::NeedsRescan {
+            return Err(IndexerError::IncrementalSyncDisabled {
+                drive,
+                reason: "volume requires full rescan".to_owned(),
+            });
+        }
+        if !self.has_mft_mappings(volume_idx) {
+            self.volumes[volume_idx].sync_state = VolumeSyncState::NeedsRescan;
+            return Err(IndexerError::IncrementalSyncDisabled {
+                drive,
+                reason: "MFT-to-slot mappings are missing".to_owned(),
+            });
+        }
+        if vol.journal_id != 0 && live_journal.journal_id != vol.journal_id {
+            let expected = vol.journal_id;
+            self.volumes[volume_idx].sync_state = VolumeSyncState::NeedsRescan;
+            return Err(IndexerError::JournalIdMismatch {
+                expected,
+                actual: live_journal.journal_id,
+            });
+        }
+        if vol.last_usn < live_journal.first_usn {
+            let checkpoint_usn = vol.last_usn;
+            self.volumes[volume_idx].sync_state = VolumeSyncState::NeedsRescan;
+            return Err(IndexerError::JournalWrapped {
+                checkpoint_usn,
+                first_usn: live_journal.first_usn,
+            });
+        }
+
+        let committed_usn = self.volumes[volume_idx].last_usn;
+        let mut report = UsnApplyReport::default();
+        let mut path_buf = String::with_capacity(256);
+
+        for ev in events {
+            if ev.usn < committed_usn {
+                report.skipped_already_committed += 1;
+                continue;
+            }
+            self.apply_single_usn_event(volume_idx, ev, provider, &mut path_buf, &mut report, true)?;
+            report.applied_events += 1;
+            self.drain_resolvable_orphans(volume_idx, provider, &mut path_buf, &mut report)?;
+        }
+
+        // Advance journal checkpoint ONLY AFTER all mutations succeeded.
+        let max_event_usn = events.iter().map(|e| e.usn).max().unwrap_or(committed_usn);
+        let new_last_usn = commit_next_usn.max(max_event_usn).max(committed_usn);
+        let v = &mut self.volumes[volume_idx];
+        if v.journal_id == 0 {
+            v.journal_id = live_journal.journal_id;
+        }
+        v.first_usn = live_journal.first_usn;
+        v.last_usn = new_last_usn;
+        if !self.pending_orphans[volume_idx].is_empty() {
+            v.sync_state = VolumeSyncState::Partial;
+        }
+
+        self.version = self.version.wrapping_add(1);
+        debug_assert!(self.validate_invariants().is_ok());
+        Ok(report)
+    }
+
+    /// Applies incremental NTFS `$UsnJrnl` change events with an optional [`MetadataProvider`].
+    ///
+    /// Rejects volumes with missing MFT mappings (`IndexerError::IncrementalSyncDisabled`) instead
+    /// of silently corrupting paths or advancing checkpoints.
+    pub fn apply_usn_events_with_metadata(
+        &mut self,
+        volume_idx: usize,
+        events: &[UsnChangeEvent],
+        provider: Option<&dyn MetadataProvider>,
+    ) -> Result<UsnApplyReport, IndexerError> {
+        let Some(vol) = self.volumes.get(volume_idx) else {
+            return Err(IndexerError::InvalidVolumeIndex {
+                volume_idx,
+                count: self.volumes.len(),
+            });
+        };
+        let live_journal = UsnJournalCheckpoint {
+            journal_id: vol.journal_id,
+            first_usn: vol.first_usn,
+            next_usn: vol.last_usn,
+        };
+        let commit_next = events
+            .iter()
+            .map(|e| e.usn)
+            .max()
+            .unwrap_or(vol.last_usn);
+        self.apply_usn_handoff(volume_idx, live_journal, events, commit_next, provider)
+    }
+
+    /// Convenience wrapper applying USN events without a filesystem metadata provider (marks
+    /// newly created / modified entries explicitly stale via [`FLAG_METADATA_STALE`]).
+    pub fn apply_usn_events(&mut self, volume_idx: usize, events: &[UsnChangeEvent]) {
+        let _ = self.apply_usn_events_with_metadata(volume_idx, events, None);
+    }
+
+    /// Refreshes all live entries marked [`FLAG_METADATA_STALE`] using `provider`.
+    pub fn refresh_stale_metadata(
+        &mut self,
+        provider: &dyn MetadataProvider,
+    ) -> MetadataRefreshReport {
+        if self.stale_metadata_count == 0 {
+            return MetadataRefreshReport::default();
+        }
+        let mut report = MetadataRefreshReport::default();
+        let mut path_buf = String::with_capacity(256);
+        for slot in 0..self.len() {
+            let f = self.flags[slot];
+            if (f & FLAG_TOMBSTONE) == 0 && (f & FLAG_METADATA_STALE) != 0 {
+                if self.refresh_slot_metadata(slot as u32, Some(provider), &mut path_buf) {
+                    report.refreshed += 1;
+                } else {
+                    report.failed += 1;
+                }
+            }
+        }
+        report.remaining_stale = self.stale_metadata_count;
+        if report.refreshed > 0 {
+            self.version = self.version.wrapping_add(1);
+        }
+        report
+    }
+
+    /// Reclaims tombstone slots and cascade-removes any descendants whose ancestor was deleted,
+    /// preserving exact multi-volume root and parent relationships (never attaching orphans to slot `0`).
     pub fn compact_tombstones(&mut self) {
         if self.tombstone_count == 0 {
             return;
         }
-        let live = self.len().saturating_sub(self.tombstone_count);
-        let mut rebuilt = Self::with_capacity(live, 22);
-        let mut remap = vec![ROOT_PARENT; self.len()];
+        let n = self.len();
 
-        for old_slot in 0..self.len() {
-            if (self.flags[old_slot] & FLAG_TOMBSTONE) != 0 {
+        // Determine transitive liveness: an entry is alive iff neither it nor any ancestor is
+        // tombstoned, out-of-bounds, or cyclic.
+        // State: 0 = unknown, 1 = visiting (cycle guard), 2 = alive, 3 = dead.
+        let mut state = vec![0u8; n];
+        for i in 0..n {
+            if (self.flags[i] & FLAG_TOMBSTONE) != 0 {
+                state[i] = 3;
+            }
+        }
+
+        let mut trail: Vec<usize> = Vec::with_capacity(64);
+        for start in 0..n {
+            if state[start] != 0 {
+                continue;
+            }
+            trail.clear();
+            let mut cur = start;
+            let outcome = loop {
+                if state[cur] == 2 {
+                    break 2u8;
+                }
+                if state[cur] == 3 || state[cur] == 1 {
+                    break 3u8;
+                }
+                state[cur] = 1;
+                trail.push(cur);
+                let p = self.parents[cur];
+                if p == ROOT_PARENT {
+                    break 2u8;
+                }
+                if (p as usize) >= n {
+                    break 3u8;
+                }
+                cur = p as usize;
+            };
+            for &node in &trail {
+                state[node] = outcome;
+            }
+        }
+
+        let live_count = state.iter().filter(|&&s| s == 2).count();
+        let mut rebuilt = Self::with_capacity(live_count, 22);
+        let mut remap = vec![ROOT_PARENT; n];
+
+        for old_slot in 0..n {
+            if state[old_slot] != 2 {
                 continue;
             }
             let name = self.display_name(old_slot as u32).to_owned();
             let base_flags = self.flags[old_slot] & !(FLAG_TOMBSTONE | FLAG_MIXED_CASE);
-            let new_slot = rebuilt.push_entry(
-                self.parents[old_slot],
-                &name,
-                self.sizes[old_slot],
-                self.mtimes[old_slot],
-                base_flags,
-            );
+            let new_slot = rebuilt
+                .try_push_entry(
+                    self.parents[old_slot],
+                    &name,
+                    self.sizes[old_slot],
+                    self.mtimes[old_slot],
+                    base_flags,
+                )
+                .expect("compaction shrinks index and cannot exceed capacity");
             remap[old_slot] = new_slot;
         }
 
+        // Every live non-root entry is guaranteed to have a live remapped parent (`!= ROOT_PARENT`).
         for p in &mut rebuilt.parents {
-            if *p != ROOT_PARENT && (*p as usize) < remap.len() {
+            if *p != ROOT_PARENT {
                 let mapped = remap[*p as usize];
-                *p = if mapped == ROOT_PARENT { 0 } else { mapped };
+                debug_assert_ne!(mapped, ROOT_PARENT, "live entry cannot have dead parent");
+                *p = mapped;
             }
         }
 
-        rebuilt.volumes = self.volumes.clone();
-        for v in &mut rebuilt.volumes {
-            if (v.root_slot as usize) < remap.len() && remap[v.root_slot as usize] != ROOT_PARENT {
-                v.root_slot = remap[v.root_slot as usize];
+        let mut new_volumes = Vec::with_capacity(self.volumes.len());
+        let mut new_mft_maps = Vec::with_capacity(self.mft_to_slot.len());
+        let mut new_pending_renames = Vec::with_capacity(self.pending_renames.len());
+        let mut new_pending_orphans = Vec::with_capacity(self.pending_orphans.len());
+
+        for vi in 0..self.volumes.len() {
+            let mut v = self.volumes[vi].clone();
+            let remapped_root = remap.get(v.root_slot as usize).copied().unwrap_or(ROOT_PARENT);
+            if remapped_root == ROOT_PARENT {
+                // Volume root itself was removed — drop this volume cleanly instead of pointing it
+                // at another volume's slot 0.
+                continue;
             }
+            v.root_slot = remapped_root;
+            new_volumes.push(v);
+
+            let map = self.mft_to_slot[vi]
+                .iter()
+                .filter_map(|(&fid, &old_slot)| {
+                    let ns = *remap.get(old_slot as usize)?;
+                    (ns != ROOT_PARENT).then_some((fid, ns))
+                })
+                .collect();
+            new_mft_maps.push(map);
+
+            let renames = self.pending_renames[vi]
+                .iter()
+                .filter_map(|(&fid, &pr)| {
+                    let ns = *remap.get(pr.old_slot as usize)?;
+                    (ns != ROOT_PARENT).then_some((
+                        fid,
+                        PendingRename {
+                            old_slot: ns,
+                            ..pr
+                        },
+                    ))
+                })
+                .collect();
+            new_pending_renames.push(renames);
+            new_pending_orphans.push(self.pending_orphans[vi].clone());
         }
-        rebuilt.mft_to_slot = self
-            .mft_to_slot
-            .iter()
-            .map(|map| {
-                map.iter()
-                    .filter_map(|(&fid, &old_slot)| {
-                        let ns = *remap.get(old_slot as usize)?;
-                        (ns != ROOT_PARENT).then_some((fid, ns))
-                    })
-                    .collect()
-            })
-            .collect();
+
+        rebuilt.volumes = new_volumes;
+        rebuilt.mft_to_slot = new_mft_maps;
+        rebuilt.pending_renames = new_pending_renames;
+        rebuilt.pending_orphans = new_pending_orphans;
         rebuilt.version = self.version.wrapping_add(1);
+        debug_assert!(rebuilt.validate_invariants().is_ok());
         *self = rebuilt;
     }
 
@@ -595,7 +1580,9 @@ impl FileIndex {
         if count == 0 {
             return index;
         }
-        let root_slot = index.push_entry(ROOT_PARENT, "C:", 0, 1_750_000_000, FLAG_IS_DIR);
+        let root_slot = index
+            .try_push_entry(ROOT_PARENT, "C:", 0, 1_750_000_000, FLAG_IS_DIR)
+            .expect("synthetic root");
         if count == 1 {
             return index;
         }
@@ -605,7 +1592,9 @@ impl FileIndex {
             if index.len() >= count {
                 break;
             }
-            let s = index.push_entry(root_slot, d, 0, 1_750_000_000, FLAG_IS_DIR);
+            let s = index
+                .try_push_entry(root_slot, d, 0, 1_750_000_000, FLAG_IS_DIR)
+                .expect("synthetic top dir");
             dir_slots.push(s);
         }
 
@@ -619,7 +1608,15 @@ impl FileIndex {
             } else {
                 format!("{sub}_{}", dir_seq / SUB_DIRS.len())
             };
-            let s = index.push_entry(parent, &name, 0, 1_750_000_000 + (dir_seq as u32 % 100_000), FLAG_IS_DIR);
+            let s = index
+                .try_push_entry(
+                    parent,
+                    &name,
+                    0,
+                    1_750_000_000 + (dir_seq as u32 % 100_000),
+                    FLAG_IS_DIR,
+                )
+                .expect("synthetic sub dir");
             dir_slots.push(s);
             dir_seq += 1;
         }
@@ -632,7 +1629,9 @@ impl FileIndex {
             let name = format!("{prefix}_{file_seq}.{ext}");
             let size = (((file_seq as u64).wrapping_mul(2654435761)) % 25_000_000) + 128;
             let mtime = 1_740_000_000 + ((file_seq as u32).wrapping_mul(17) % 25_000_000);
-            index.push_entry(parent, &name, size, mtime, 0);
+            index
+                .try_push_entry(parent, &name, size, mtime, 0)
+                .expect("synthetic file");
             file_seq += 1;
         }
 
@@ -643,61 +1642,341 @@ impl FileIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
-    #[test]
-    fn synthetic_index_reconstructs_full_paths_and_mixed_case() {
-        let idx = FileIndex::generate_synthetic(2_000);
-        assert_eq!(idx.len(), 2_000);
-        let bd = idx.memory_breakdown();
-        assert!(bd.bytes_per_entry < 120.0);
+    struct MockMetadata(HashMap<String, EntryMetadata>);
 
-        let mut path = String::new();
-        idx.resolve_path(1_999, &mut path);
-        assert!(path.starts_with("C:\\"));
-        assert!(path.contains('.'));
+    impl MetadataProvider for MockMetadata {
+        fn fetch_metadata(&self, full_path: &str) -> Result<EntryMetadata, std::io::Error> {
+            self.0
+                .get(full_path)
+                .copied()
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "missing"))
+        }
     }
 
     #[test]
-    fn mft_records_resolve_parents_and_apply_usn_deltas() {
-        let recs = vec![
+    fn checked_conversion_helpers_guard_u16_and_u32_boundaries() {
+        assert_eq!(checked_slot_index(0).unwrap(), 0);
+        assert_eq!(
+            checked_slot_index((ROOT_PARENT - 1) as usize).unwrap(),
+            ROOT_PARENT - 1
+        );
+        assert!(matches!(
+            checked_slot_index(ROOT_PARENT as usize),
+            Err(IndexerError::CapacityExceeded { field: "slot_index", .. })
+        ));
+
+        assert_eq!(checked_name_len(u16::MAX as usize).unwrap(), u16::MAX);
+        assert!(matches!(
+            checked_name_len(u16::MAX as usize + 1),
+            Err(IndexerError::CapacityExceeded { field: "name_byte_len", .. })
+        ));
+
+        assert_eq!(checked_slab_offset(u32::MAX as usize - 10, 10).unwrap(), u32::MAX - 10);
+        assert!(matches!(
+            checked_slab_offset(u32::MAX as usize - 10, 11),
+            Err(IndexerError::CapacityExceeded { field: "name_slab_offset", .. })
+        ));
+    }
+
+    #[test]
+    fn resolve_path_handles_deep_trees_beyond_64_levels_and_rejects_cycles() {
+        let mut idx = FileIndex::new();
+        let mut parent = idx
+            .try_push_entry(ROOT_PARENT, "C:", 0, 100, FLAG_IS_DIR)
+            .unwrap();
+        for level in 0..80 {
+            parent = idx
+                .try_push_entry(parent, &format!("d{level}"), 0, 100, FLAG_IS_DIR)
+                .unwrap();
+        }
+        let leaf = idx
+            .try_push_entry(parent, "deep.txt", 42, 100, 0)
+            .unwrap();
+
+        let mut path = String::new();
+        idx.try_resolve_path(leaf, &mut path)
+            .expect("depth 82 must resolve without truncation");
+        assert!(path.starts_with("C:\\d0\\d1\\"));
+        assert!(path.ends_with("\\d79\\deep.txt"));
+        assert_eq!(path.matches('\\').count(), 81);
+
+        // Inject a parent cycle internally and verify explicit cycle error
+        idx.parents[2] = 5;
+        idx.parents[5] = 2;
+        assert_eq!(
+            idx.try_resolve_path(5, &mut path),
+            Err(PathResolveError::ParentCycleDetected { slot: 5 })
+        );
+        assert!(!idx.resolve_path(5, &mut path));
+        assert!(path.is_empty());
+
+        // Inject an out-of-bounds parent and verify explicit error
+        idx.parents[1] = 999_999;
+        assert!(matches!(
+            idx.try_resolve_path(1, &mut path),
+            Err(PathResolveError::InvalidParentReference { .. })
+        ));
+    }
+
+    #[test]
+    fn compaction_cascades_deleted_parent_descendants_across_multiple_volumes() {
+        let c_recs = vec![
             RawFileRecord {
-                file_id: 20,
+                file_id: 10,
                 parent_id: NTFS_ROOT_RECORD_ID,
-                name: "Projects".to_owned(),
+                name: "DeleteMe".to_owned(),
                 size: 0,
                 mtime_unix_secs: 100,
                 flags: FLAG_IS_DIR,
             },
             RawFileRecord {
-                file_id: 21,
-                parent_id: 20,
-                name: "Lappy.rs".to_owned(),
+                file_id: 11,
+                parent_id: 10,
+                name: "Nested".to_owned(),
+                size: 0,
+                mtime_unix_secs: 100,
+                flags: FLAG_IS_DIR,
+            },
+            RawFileRecord {
+                file_id: 12,
+                parent_id: 11,
+                name: "orphan.txt".to_owned(),
+                size: 12,
+                mtime_unix_secs: 100,
+                flags: 0,
+            },
+            RawFileRecord {
+                file_id: 13,
+                parent_id: NTFS_ROOT_RECORD_ID,
+                name: "KeepC.txt".to_owned(),
+                size: 50,
+                mtime_unix_secs: 100,
+                flags: 0,
+            },
+        ];
+        let d_recs = vec![RawFileRecord {
+            file_id: 20,
+            parent_id: NTFS_ROOT_RECORD_ID,
+            name: "KeepD.txt".to_owned(),
+            size: 77,
+            mtime_unix_secs: 200,
+            flags: 0,
+        }];
+
+        let mut idx = FileIndex::from_mft_records('C', c_recs, None);
+        idx.try_add_mft_volume('D', d_recs, None, VolumeSyncState::Offline)
+            .unwrap();
+
+        // Delete parent directory "DeleteMe" on C:
+        idx.apply_usn_events_with_metadata(
+            0,
+            &[UsnChangeEvent {
+                usn: 10,
+                file_id: 10,
+                parent_id: NTFS_ROOT_RECORD_ID,
+                name: "DeleteMe".to_owned(),
+                is_dir: true,
+                flags: FLAG_IS_DIR,
+                reason: 0,
+                kind: UsnChangeKind::Delete,
+            }],
+            None,
+        )
+        .unwrap();
+
+        idx.compact_tombstones();
+        idx.validate_invariants().expect("valid invariants after compaction");
+
+        // C:, KeepC.txt, D:, KeepD.txt = 4 live entries; Nested and orphan.txt must be gone!
+        assert_eq!(idx.len(), 4);
+        let mut p = String::new();
+        let d_slot = idx.slot_for_file_id(1, 20).expect("D: file preserved");
+        idx.try_resolve_path(d_slot, &mut p).unwrap();
+        assert_eq!(p, "D:\\KeepD.txt");
+    }
+
+    #[test]
+    fn usn_unresolved_parents_queue_and_resolve_when_parent_arrives() {
+        let mut idx = FileIndex::from_mft_records('C', Vec::new(), None);
+
+        // Child arrives BEFORE parent directory (out-of-order): must NOT attach to C:\!
+        let rep1 = idx
+            .apply_usn_events_with_metadata(
+                0,
+                &[UsnChangeEvent {
+                    usn: 10,
+                    file_id: 50,
+                    parent_id: 40,
+                    name: "child.rs".to_owned(),
+                    is_dir: false,
+                    flags: 0,
+                    reason: 0,
+                    kind: UsnChangeKind::Create,
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(rep1.queued_orphans, 1);
+        assert_eq!(idx.unresolved_orphan_count(0), 1);
+        assert!(idx.slot_for_file_id(0, 50).is_none());
+
+        // Parent directory arrives later -> queued child resolves under C:\ParentDir\child.rs!
+        let rep2 = idx
+            .apply_usn_events_with_metadata(
+                0,
+                &[UsnChangeEvent {
+                    usn: 11,
+                    file_id: 40,
+                    parent_id: NTFS_ROOT_RECORD_ID,
+                    name: "ParentDir".to_owned(),
+                    is_dir: true,
+                    flags: FLAG_IS_DIR,
+                    reason: 0,
+                    kind: UsnChangeKind::Create,
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(rep2.resolved_orphans, 1);
+        assert_eq!(idx.unresolved_orphan_count(0), 0);
+
+        let child_slot = idx.slot_for_file_id(0, 50).expect("child resolved");
+        let mut path = String::new();
+        idx.try_resolve_path(child_slot, &mut path).unwrap();
+        assert_eq!(path, "C:\\ParentDir\\child.rs");
+    }
+
+    #[test]
+    fn usn_metadata_updates_refresh_or_mark_stale_and_handoff_validates_journal() {
+        let cp = UsnJournalCheckpoint {
+            journal_id: 0xAA11,
+            first_usn: 100,
+            next_usn: 500,
+        };
+        let recs = vec![RawFileRecord {
+            file_id: 20,
+            parent_id: NTFS_ROOT_RECORD_ID,
+            name: "doc.txt".to_owned(),
+            size: 10,
+            mtime_unix_secs: 1_700_000_000,
+            flags: 0,
+        }];
+        let mut idx = FileIndex::from_mft_records('C', recs, Some(cp));
+
+        // 1. DataModified without provider marks entry explicitly stale
+        let rep = idx
+            .apply_usn_handoff(
+                0,
+                cp,
+                &[UsnChangeEvent {
+                    usn: 510,
+                    file_id: 20,
+                    parent_id: NTFS_ROOT_RECORD_ID,
+                    name: "doc.txt".to_owned(),
+                    is_dir: false,
+                    flags: 0,
+                    reason: USN_REASON_DATA_EXTEND,
+                    kind: UsnChangeKind::DataModified,
+                }],
+                520,
+                None,
+            )
+            .unwrap();
+        assert_eq!(rep.metadata_refresh_failures, 1);
+        assert_eq!(idx.stale_metadata_count(), 1);
+        assert_eq!(idx.volumes()[0].last_usn, 520);
+
+        // 2. Refresh stale metadata via MockMetadata clears stale flag & updates size/mtime
+        let mut map = HashMap::new();
+        map.insert(
+            "C:\\doc.txt".to_owned(),
+            EntryMetadata {
                 size: 4096,
-                mtime_unix_secs: 200,
+                mtime_unix_secs: 1_750_000_000,
+                flags: None,
+            },
+        );
+        let provider = MockMetadata(map);
+        let ref_rep = idx.refresh_stale_metadata(&provider);
+        assert_eq!(ref_rep.refreshed, 1);
+        assert_eq!(ref_rep.remaining_stale, 0);
+        let slot = idx.slot_for_file_id(0, 20).unwrap();
+        assert_eq!(idx.entry_size(slot), Some(4096));
+        assert_eq!(idx.entry_mtime(slot), Some(1_750_000_000));
+
+        // 3. Journal wraparound must fail with JournalWrapped and mark volume NeedsRescan
+        let wrapped = UsnJournalCheckpoint {
+            journal_id: 0xAA11,
+            first_usn: 900,
+            next_usn: 1000,
+        };
+        assert!(matches!(
+            idx.apply_usn_handoff(0, wrapped, &[], 1000, None),
+            Err(IndexerError::JournalWrapped { .. })
+        ));
+        assert_eq!(idx.volume_sync_state(0), Some(VolumeSyncState::NeedsRescan));
+        assert_eq!(idx.volumes()[0].last_usn, 520); // checkpoint must NOT advance!
+    }
+
+    #[test]
+    fn directory_rename_reparents_children_and_preserves_paths() {
+        let recs = vec![
+            RawFileRecord {
+                file_id: 10,
+                parent_id: NTFS_ROOT_RECORD_ID,
+                name: "OldDir".to_owned(),
+                size: 0,
+                mtime_unix_secs: 100,
+                flags: FLAG_IS_DIR,
+            },
+            RawFileRecord {
+                file_id: 11,
+                parent_id: 10,
+                name: "inside.rs".to_owned(),
+                size: 512,
+                mtime_unix_secs: 101,
                 flags: 0,
             },
         ];
         let mut idx = FileIndex::from_mft_records('C', recs, None);
-        let mut path = String::new();
-        idx.resolve_path(2, &mut path);
-        assert_eq!(path, "C:\\Projects\\Lappy.rs");
-
-        idx.apply_usn_events(
+        idx.apply_usn_events_with_metadata(
             0,
-            &[UsnChangeEvent {
-                usn: 500,
-                file_id: 21,
-                parent_id: 20,
-                name: "LappyRenamed.rs".to_owned(),
-                is_dir: false,
-                flags: 0,
-                reason: 0,
-                kind: UsnChangeKind::RenameNew,
-            }],
-        );
-        assert_eq!(idx.tombstone_count, 1);
+            &[
+                UsnChangeEvent {
+                    usn: 1,
+                    file_id: 10,
+                    parent_id: NTFS_ROOT_RECORD_ID,
+                    name: "OldDir".to_owned(),
+                    is_dir: true,
+                    flags: FLAG_IS_DIR,
+                    reason: 0,
+                    kind: UsnChangeKind::RenameOld,
+                },
+                UsnChangeEvent {
+                    usn: 2,
+                    file_id: 10,
+                    parent_id: NTFS_ROOT_RECORD_ID,
+                    name: "NewDir".to_owned(),
+                    is_dir: true,
+                    flags: FLAG_IS_DIR,
+                    reason: 0,
+                    kind: UsnChangeKind::RenameNew,
+                },
+            ],
+            None,
+        )
+        .unwrap();
+
+        let child_slot = idx.slot_for_file_id(0, 11).unwrap();
+        let mut path = String::new();
+        idx.try_resolve_path(child_slot, &mut path).unwrap();
+        assert_eq!(path, "C:\\NewDir\\inside.rs");
+
         idx.compact_tombstones();
-        assert_eq!(idx.tombstone_count, 0);
-        assert_eq!(idx.len(), 3);
+        let child_slot2 = idx.slot_for_file_id(0, 11).unwrap();
+        idx.try_resolve_path(child_slot2, &mut path).unwrap();
+        assert_eq!(path, "C:\\NewDir\\inside.rs");
     }
 }

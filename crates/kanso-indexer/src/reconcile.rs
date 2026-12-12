@@ -1,0 +1,290 @@
+//! Filesystem watcher overflow reconciliation controller for unprivileged directory indexes.
+//!
+//! Whenever `ReadDirectoryChangesW` reports [`WatchEventKind::Overflow`] or [`WatchEventKind::Error`],
+//! the controller immediately invalidates the watched scope (`DirectorySyncState::NeedsRescan`),
+//! refuses to report the index as current until reconciliation finishes, buffers overlapping events
+//! during rescan, and swaps in a clean re-crawled [`FileIndex`].
+
+use crate::engine::{IndexBuildInfo, index_directory};
+use crate::error::IndexerError;
+use crate::store::FileIndex;
+use kanso_win32::{
+    CrawlCompleteness, DEFAULT_WATCHER_BUFFER_BYTES, DirectoryWatchEvent, WatchEventKind,
+};
+use std::path::{Path, PathBuf};
+
+/// Explicit synchronization state of a watched directory index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectorySyncState {
+    /// Index matches the watched directory and no unrecovered overflow has occurred.
+    InSync,
+    /// Initial scan or latest reconciliation was partial (e.g. access-denied subdirs).
+    Partial,
+    /// Notification buffer overflowed or watcher failed; index is **not** current until reconciled.
+    NeedsRescan,
+    /// Rescan / reconciliation is actively running.
+    Reconciling,
+}
+
+/// Action the caller/daemon should take after feeding a watch event to [`DirectorySyncController`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchAction {
+    /// Event was accepted (or buffered during reconciliation); no rescan needed.
+    None,
+    /// Watch scope was invalidated (overflow/error) — caller should schedule [`DirectorySyncController::reconcile_now`]
+    /// and restart the watcher if it exited with [`WatchEventKind::Error`].
+    ScheduleRescan { restart_watcher: bool },
+}
+
+/// Coordinates a directory-backed [`FileIndex`] with live [`DirectoryWatchEvent`]s and
+/// overflow-triggered full reconciliation.
+pub struct DirectorySyncController {
+    root: PathBuf,
+    index: FileIndex,
+    state: DirectorySyncState,
+    watcher_buffer_bytes: usize,
+    overflow_count: usize,
+    reconciliation_count: usize,
+    buffered_during_reconcile: Vec<DirectoryWatchEvent>,
+    needs_followup_rescan: bool,
+}
+
+impl DirectorySyncController {
+    /// Performs an initial crawl of `root` and returns a ready [`DirectorySyncController`].
+    pub fn build(root: PathBuf, threads: Option<usize>) -> Result<(Self, IndexBuildInfo), IndexerError> {
+        let (index, info) = index_directory(&root, threads)?;
+        let state = if info.is_complete {
+            DirectorySyncState::InSync
+        } else {
+            DirectorySyncState::Partial
+        };
+        Ok((
+            Self {
+                root,
+                index,
+                state,
+                watcher_buffer_bytes: DEFAULT_WATCHER_BUFFER_BYTES,
+                overflow_count: 0,
+                reconciliation_count: 0,
+                buffered_during_reconcile: Vec::new(),
+                needs_followup_rescan: false,
+            },
+            info,
+        ))
+    }
+
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    #[must_use]
+    pub fn index(&self) -> &FileIndex {
+        &self.index
+    }
+
+    #[must_use]
+    pub fn index_mut(&mut self) -> &mut FileIndex {
+        &mut self.index
+    }
+
+    #[must_use]
+    pub const fn state(&self) -> DirectorySyncState {
+        self.state
+    }
+
+    /// Returns `true` only when the index is completely in sync (never `true` after an overflow
+    /// before reconciliation completes).
+    #[must_use]
+    pub const fn is_current(&self) -> bool {
+        matches!(self.state, DirectorySyncState::InSync)
+    }
+
+    #[must_use]
+    pub const fn overflow_count(&self) -> usize {
+        self.overflow_count
+    }
+
+    #[must_use]
+    pub const fn reconciliation_count(&self) -> usize {
+        self.reconciliation_count
+    }
+
+    /// Recommended watcher buffer size (doubles up to 4 MiB after repeated overflows).
+    #[must_use]
+    pub const fn recommended_watcher_buffer_bytes(&self) -> usize {
+        self.watcher_buffer_bytes
+    }
+
+    /// Feeds a live watch event from [`kanso_win32::DirectoryWatcher`].
+    pub fn on_watch_event(&mut self, event: DirectoryWatchEvent) -> WatchAction {
+        match event.kind {
+            WatchEventKind::Overflow => {
+                self.overflow_count += 1;
+                // Grow recommended buffer size (capped at 4 MiB) so watcher restart avoids repeat overflows.
+                self.watcher_buffer_bytes = (self.watcher_buffer_bytes * 2).min(4 * 1024 * 1024);
+                if self.state == DirectorySyncState::Reconciling {
+                    self.needs_followup_rescan = true;
+                } else {
+                    self.state = DirectorySyncState::NeedsRescan;
+                }
+                WatchAction::ScheduleRescan {
+                    restart_watcher: false,
+                }
+            }
+            WatchEventKind::Error => {
+                if self.state == DirectorySyncState::Reconciling {
+                    self.needs_followup_rescan = true;
+                } else {
+                    self.state = DirectorySyncState::NeedsRescan;
+                }
+                WatchAction::ScheduleRescan {
+                    restart_watcher: true,
+                }
+            }
+            _ => {
+                if self.state == DirectorySyncState::Reconciling {
+                    self.buffered_during_reconcile.push(event);
+                    self.needs_followup_rescan = true;
+                    WatchAction::None
+                } else {
+                    // Incremental directory-watch mutation requires rescan/reconciliation for full accuracy.
+                    self.state = DirectorySyncState::NeedsRescan;
+                    WatchAction::ScheduleRescan {
+                        restart_watcher: false,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Transitions into [`DirectorySyncState::Reconciling`] explicitly (useful when running the
+    /// crawl on a background thread while continuing to buffer incoming watch events).
+    pub fn begin_reconciliation(&mut self) {
+        self.state = DirectorySyncState::Reconciling;
+        self.needs_followup_rescan = false;
+        self.buffered_during_reconcile.clear();
+    }
+
+    /// Commits a freshly crawled `(FileIndex, IndexBuildInfo)` produced during reconciliation.
+    ///
+    /// If another overflow or mutating event arrived while reconciliation was in flight, keeps the
+    /// controller in [`DirectorySyncState::NeedsRescan`] so the caller runs a follow-up pass.
+    pub fn finish_reconciliation(&mut self, fresh_index: FileIndex, info: &IndexBuildInfo) {
+        self.index = fresh_index;
+        self.reconciliation_count += 1;
+        if self.needs_followup_rescan || !self.buffered_during_reconcile.is_empty() {
+            self.buffered_during_reconcile.clear();
+            self.needs_followup_rescan = false;
+            self.state = DirectorySyncState::NeedsRescan;
+        } else if info
+            .crawl_diagnostics
+            .as_ref()
+            .is_none_or(|d| d.completeness() == CrawlCompleteness::Complete)
+        {
+            self.state = DirectorySyncState::InSync;
+        } else {
+            self.state = DirectorySyncState::Partial;
+        }
+    }
+
+    /// Synchronously reconciles the index against `self.root`, looping if an overlapping overflow
+    /// occurred mid-scan.
+    pub fn reconcile_now(&mut self, threads: Option<usize>) -> Result<IndexBuildInfo, IndexerError> {
+        self.begin_reconciliation();
+        let (fresh, info) = index_directory(&self.root, threads)?;
+        self.finish_reconciliation(fresh, &info);
+        Ok(info)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::query::{SearchMode, SearchSession, SortOrder};
+    use std::fs;
+
+    #[test]
+    fn forced_overflow_invalidates_scope_and_reconciles_index_to_filesystem() {
+        let dir = std::env::temp_dir().join(format!(
+            "kanso_reconcile_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("keep.txt"), "hello").unwrap();
+        fs::write(dir.join("sub").join("delete_me.txt"), "bye").unwrap();
+
+        let (mut ctrl, info) = DirectorySyncController::build(dir.clone(), Some(2)).unwrap();
+        assert!(info.is_complete);
+        assert!(ctrl.is_current());
+
+        // Mutate filesystem while simulating a watcher ring-buffer overflow
+        fs::remove_file(dir.join("sub").join("delete_me.txt")).unwrap();
+        fs::write(dir.join("sub").join("created_during_overflow.rs"), "fn ok() {}").unwrap();
+
+        let action = ctrl.on_watch_event(DirectoryWatchEvent {
+            kind: WatchEventKind::Overflow,
+            rel_path: String::new(),
+        });
+        assert_eq!(
+            action,
+            WatchAction::ScheduleRescan {
+                restart_watcher: false
+            }
+        );
+        // Must NOT report index as current before reconciliation completes!
+        assert!(!ctrl.is_current());
+        assert_eq!(ctrl.state(), DirectorySyncState::NeedsRescan);
+        assert_eq!(ctrl.overflow_count(), 1);
+        assert!(ctrl.recommended_watcher_buffer_bytes() > DEFAULT_WATCHER_BUFFER_BYTES);
+
+        // Simulate an overlapping event arriving mid-reconciliation -> stays NeedsRescan until drained
+        ctrl.begin_reconciliation();
+        assert_eq!(ctrl.state(), DirectorySyncState::Reconciling);
+        assert!(!ctrl.is_current());
+        let _ = ctrl.on_watch_event(DirectoryWatchEvent {
+            kind: WatchEventKind::Added,
+            rel_path: "sub\\created_during_overflow.rs".to_owned(),
+        });
+        let (mid_idx, mid_info) = index_directory(&dir, Some(2)).unwrap();
+        ctrl.finish_reconciliation(mid_idx, &mid_info);
+        assert_eq!(
+            ctrl.state(),
+            DirectorySyncState::NeedsRescan,
+            "overlapping event during reconciliation must require follow-up pass"
+        );
+
+        // Clean reconciliation returns to InSync and matches exact filesystem contents
+        ctrl.reconcile_now(Some(2)).unwrap();
+        assert!(ctrl.is_current());
+        assert_eq!(ctrl.state(), DirectorySyncState::InSync);
+
+        let mut session = SearchSession::new();
+        let created = session.search(
+            ctrl.index(),
+            "created_during_overflow",
+            SearchMode::Substring,
+            SortOrder::Relevance,
+            10,
+            None,
+        );
+        assert_eq!(created.total_matches, 1);
+
+        let deleted = session.search(
+            ctrl.index(),
+            "delete_me",
+            SearchMode::Substring,
+            SortOrder::Relevance,
+            10,
+            None,
+        );
+        assert_eq!(deleted.total_matches, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

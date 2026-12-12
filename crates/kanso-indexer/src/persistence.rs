@@ -1,39 +1,64 @@
-//! Zero-registry `memmap2` snapshot persistence (`%LOCALAPPDATA%\Kanso\file_index.bin`).
+//! Zero-registry `memmap2` + `blake3` snapshot persistence (`%LOCALAPPDATA%\Kanso\file_index.bin`).
 //!
-//! Stores all SoA columns contiguously with a fast 64-bit FNV-1a integrity checksum so
-//! warm restarts map and hydrate 1,000,000+ entries in milliseconds.
+//! Uses `tempfile::NamedTempFile` (Steven Allen, MIT/Apache-2.0) for crash-safe durable
+//! write -> `sync_all()` -> atomic replacement on Windows so interrupted writes or failed
+//! replacements never destroy the last known-good snapshot.
+//!
+//! Format `KIDX` v2 stores all SoA columns plus per-volume `mft_to_slot` lookup tables and
+//! `VolumeSyncState`, protected by a full 256-bit `blake3` digest over both header fields and
+//! payload. All counts, offsets, UTF-8 spans, extension IDs, flags, parent chains, cycle freedom,
+//! and trailing bytes are validated before exposing a hydrated [`FileIndex`].
 
+use crate::error::PersistenceError;
 use crate::store::{
-    ExtensionInterner, FileIndex, IndexedVolumeMeta, NameSpan, OrigNameRef,
+    ALL_KNOWN_FLAGS, ExtensionInterner, FLAG_METADATA_STALE, FLAG_TOMBSTONE, FileIndex,
+    IndexedVolumeMeta, NameSpan, OrigNameRef, ROOT_PARENT, VolumeSyncState,
 };
 use memmap2::Mmap;
+use rustc_hash::FxHashMap;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::mem::size_of;
 use std::path::Path;
+use tempfile::Builder;
 
 const MAGIC: &[u8; 4] = b"KIDX";
-const FORMAT_VERSION: u32 = 1;
-const HEADER_SIZE: usize = 64;
+const FORMAT_VERSION: u32 = 2;
+const HEADER_PREFIX_SIZE: usize = 64;
+const HEADER_SIZE: usize = 96; // 64 bytes metadata + 32-byte blake3 digest
+const TEMP_PREFIX: &str = ".kanso_snap_";
+const TEMP_SUFFIX: &str = ".tmp";
+
+// Hard allocation ceilings defending against hostile or corrupted local snapshot files.
+pub const MAX_SNAPSHOT_ENTRIES: u64 = 50_000_000;
+pub const MAX_SNAPSHOT_SLAB_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const MAX_SNAPSHOT_EXT_COUNT: u64 = u16::MAX as u64;
+pub const MAX_SNAPSHOT_VOLUMES: u64 = 64;
+pub const MAX_SNAPSHOT_MFT_MAPPINGS: u64 = 50_000_000;
 
 /// Read-only zero-copy `memmap2` view over a persisted `file_index.bin` snapshot.
 pub struct MmapSnapshotView {
     _mmap: Mmap,
     pub entry_count: usize,
     pub hot_slab_len: usize,
+    pub volume_count: usize,
+    pub mft_mapping_count: usize,
 }
 
 impl MmapSnapshotView {
-    /// Maps a snapshot file directly into virtual memory without copying SoA slabs.
+    /// Maps a snapshot file directly into virtual memory after verifying magic, version, and bounds.
     pub fn open(path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
-        // SAFETY: Snapshot files are written atomically via `.tmp` + rename and validated before reading.
+        // SAFETY: Snapshot files are written via `tempfile` + `sync_all` + atomic `persist`,
+        // and header + digest are validated before trusting fields.
         let mmap = unsafe { Mmap::map(&file)? };
-        let hdr = parse_header(&mmap)?;
+        let hdr = parse_and_verify_header(&mmap).map_err(PersistenceError::into_io_error)?;
         Ok(Self {
             _mmap: mmap,
             entry_count: hdr.entry_count as usize,
             hot_slab_len: hdr.lower_slab_len as usize,
+            volume_count: hdr.volume_count as usize,
+            mft_mapping_count: hdr.total_mft_mappings as usize,
         })
     }
 }
@@ -45,44 +70,85 @@ struct SnapshotHeader {
     orig_slab_len: u64,
     ext_count: u64,
     volume_count: u64,
-    checksum: u64,
+    total_mft_mappings: u64,
+    digest: [u8; 32],
 }
 
-fn fast_checksum_64(bytes: &[u8]) -> u64 {
-    let digest = blake3::hash(bytes);
-    let b = digest.as_bytes();
-    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+fn compute_snapshot_digest(header_prefix: &[u8; HEADER_PREFIX_SIZE], payload: &[u8]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(header_prefix);
+    hasher.update(payload);
+    *hasher.finalize().as_bytes()
 }
 
-fn parse_header(data: &[u8]) -> io::Result<SnapshotHeader> {
+fn check_limit(field: &'static str, count: u64, limit: u64) -> Result<usize, PersistenceError> {
+    if count > limit {
+        return Err(PersistenceError::AllocationLimitExceeded {
+            field,
+            count,
+            limit,
+        });
+    }
+    usize::try_from(count).map_err(|_| PersistenceError::AllocationLimitExceeded {
+        field,
+        count,
+        limit,
+    })
+}
+
+fn parse_and_verify_header(data: &[u8]) -> Result<SnapshotHeader, PersistenceError> {
     if data.len() < HEADER_SIZE {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "snapshot shorter than header",
+        return Err(PersistenceError::InvalidData(
+            "snapshot shorter than 96-byte KIDX v2 header".to_owned(),
         ));
     }
     if &data[0..4] != MAGIC {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid KIDX magic",
+        return Err(PersistenceError::InvalidData(
+            "invalid KIDX magic".to_owned(),
         ));
     }
     let ver = u32::from_le_bytes(data[4..8].try_into().unwrap());
     if ver != FORMAT_VERSION {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("unsupported snapshot version {ver}"),
-        ));
+        return Err(PersistenceError::UnsupportedVersion(ver));
     }
-    Ok(SnapshotHeader {
+
+    let mut prefix = [0u8; HEADER_PREFIX_SIZE];
+    prefix.copy_from_slice(&data[0..HEADER_PREFIX_SIZE]);
+    let mut stored_digest = [0u8; 32];
+    stored_digest.copy_from_slice(&data[HEADER_PREFIX_SIZE..HEADER_SIZE]);
+
+    let payload = &data[HEADER_SIZE..];
+    let computed = compute_snapshot_digest(&prefix, payload);
+    if computed != stored_digest {
+        return Err(PersistenceError::ChecksumMismatch);
+    }
+
+    let hdr = SnapshotHeader {
         entry_count: u64::from_le_bytes(data[8..16].try_into().unwrap()),
         lower_slab_len: u64::from_le_bytes(data[16..24].try_into().unwrap()),
         orig_refs_count: u64::from_le_bytes(data[24..32].try_into().unwrap()),
         orig_slab_len: u64::from_le_bytes(data[32..40].try_into().unwrap()),
         ext_count: u64::from_le_bytes(data[40..48].try_into().unwrap()),
         volume_count: u64::from_le_bytes(data[48..56].try_into().unwrap()),
-        checksum: u64::from_le_bytes(data[56..64].try_into().unwrap()),
-    })
+        total_mft_mappings: u64::from_le_bytes(data[56..64].try_into().unwrap()),
+        digest: stored_digest,
+    };
+
+    // Enforce strict allocation bounds before allocating any hydration Vec.
+    let _ = check_limit("entry_count", hdr.entry_count, MAX_SNAPSHOT_ENTRIES)?;
+    let _ = check_limit("lower_slab_len", hdr.lower_slab_len, MAX_SNAPSHOT_SLAB_BYTES)?;
+    let _ = check_limit("orig_refs_count", hdr.orig_refs_count, hdr.entry_count)?;
+    let _ = check_limit("orig_slab_len", hdr.orig_slab_len, MAX_SNAPSHOT_SLAB_BYTES)?;
+    let _ = check_limit("ext_count", hdr.ext_count, MAX_SNAPSHOT_EXT_COUNT)?;
+    let _ = check_limit("volume_count", hdr.volume_count, MAX_SNAPSHOT_VOLUMES)?;
+    let _ = check_limit(
+        "total_mft_mappings",
+        hdr.total_mft_mappings,
+        MAX_SNAPSHOT_MFT_MAPPINGS,
+    )?;
+
+    let _ = hdr.digest;
+    Ok(hdr)
 }
 
 fn slice_as_bytes<T>(slice: &[T]) -> &[u8] {
@@ -90,17 +156,20 @@ fn slice_as_bytes<T>(slice: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice)) }
 }
 
-fn read_pod_vec<T: Copy + Default>(data: &[u8], off: &mut usize, count: usize) -> io::Result<Vec<T>> {
+fn read_pod_vec<T: Copy + Default>(
+    data: &[u8],
+    off: &mut usize,
+    count: usize,
+) -> Result<Vec<T>, PersistenceError> {
     let byte_len = count
         .checked_mul(size_of::<T>())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "snapshot size overflow"))?;
+        .ok_or_else(|| PersistenceError::InvalidData("snapshot byte-length overflow".to_owned()))?;
     let end = off
         .checked_add(byte_len)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "snapshot offset overflow"))?;
+        .ok_or_else(|| PersistenceError::InvalidData("snapshot offset overflow".to_owned()))?;
     if end > data.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "truncated snapshot payload",
+        return Err(PersistenceError::InvalidData(
+            "truncated snapshot payload".to_owned(),
         ));
     }
     let mut vec = vec![T::default(); count];
@@ -116,14 +185,33 @@ fn read_pod_vec<T: Copy + Default>(data: &[u8], off: &mut usize, count: usize) -
     Ok(vec)
 }
 
-/// Atomically writes `index` to `path` via a `.tmp` sibling and returns bytes written.
-pub fn save_snapshot(index: &FileIndex, path: &Path) -> io::Result<u64> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+fn read_exact_slice<'a>(
+    data: &'a [u8],
+    off: &mut usize,
+    len: usize,
+) -> Result<&'a [u8], PersistenceError> {
+    let end = off
+        .checked_add(len)
+        .ok_or_else(|| PersistenceError::InvalidData("snapshot slice offset overflow".to_owned()))?;
+    if end > data.len() {
+        return Err(PersistenceError::InvalidData(
+            "truncated snapshot section".to_owned(),
+        ));
     }
-    let tmp_path = path.with_extension("bin.tmp");
+    let slice = &data[*off..end];
+    *off = end;
+    Ok(slice)
+}
 
-    let mut payload = Vec::with_capacity(index.memory_breakdown().total_bytes + 4096);
+fn encode_snapshot_bytes(index: &FileIndex) -> Result<([u8; HEADER_SIZE], Vec<u8>), PersistenceError> {
+    index
+        .validate_invariants()
+        .map_err(PersistenceError::InvariantViolation)?;
+
+    let total_mft_mappings: usize = index.mft_to_slot.iter().map(FxHashMap::len).sum();
+    let est = index.memory_breakdown().total_bytes + total_mft_mappings * 12 + 4096;
+    let mut payload = Vec::with_capacity(est);
+
     payload.extend_from_slice(&index.name_lower_slab);
     payload.extend_from_slice(slice_as_bytes(&index.name_spans));
     payload.extend_from_slice(slice_as_bytes(&index.sig_masks));
@@ -136,69 +224,148 @@ pub fn save_snapshot(index: &FileIndex, path: &Path) -> io::Result<u64> {
 
     for ext in &index.ext_table.names {
         let bytes = ext.as_bytes();
-        let len = bytes.len().min(u16::MAX as usize) as u16;
+        let len = u16::try_from(bytes.len()).map_err(|_| {
+            PersistenceError::InvalidData("extension length exceeds u16::MAX".to_owned())
+        })?;
         payload.extend_from_slice(&len.to_le_bytes());
-        payload.extend_from_slice(&bytes[..len as usize]);
+        payload.extend_from_slice(bytes);
     }
-    for vol in &index.volumes {
+
+    for (vi, vol) in index.volumes.iter().enumerate() {
+        let map = &index.mft_to_slot[vi];
+        let map_len = u32::try_from(map.len()).map_err(|_| {
+            PersistenceError::InvalidData("mft_to_slot length exceeds u32::MAX".to_owned())
+        })?;
         payload.extend_from_slice(&(vol.drive_letter as u32).to_le_bytes());
         payload.extend_from_slice(&vol.root_slot.to_le_bytes());
         payload.extend_from_slice(&vol.journal_id.to_le_bytes());
+        payload.extend_from_slice(&vol.first_usn.to_le_bytes());
         payload.extend_from_slice(&vol.last_usn.to_le_bytes());
+        payload.push(vol.sync_state.as_u8());
+        payload.extend_from_slice(&[0u8; 3]); // reserved padding
+        payload.extend_from_slice(&map_len.to_le_bytes());
     }
 
-    let checksum = fast_checksum_64(&payload);
+    // Persist deterministic sorted `(file_id, slot)` pairs per volume so warm restarts support
+    // immediate incremental USN replay without losing lookup state.
+    for map in &index.mft_to_slot {
+        let mut pairs: Vec<(u64, u32)> = map.iter().map(|(&fid, &slot)| (fid, slot)).collect();
+        pairs.sort_unstable_by_key(|&(fid, _)| fid);
+        for (fid, slot) in pairs {
+            payload.extend_from_slice(&fid.to_le_bytes());
+            payload.extend_from_slice(&slot.to_le_bytes());
+        }
+    }
+
+    let mut prefix = [0u8; HEADER_PREFIX_SIZE];
+    prefix[0..4].copy_from_slice(MAGIC);
+    prefix[4..8].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+    prefix[8..16].copy_from_slice(&(index.len() as u64).to_le_bytes());
+    prefix[16..24].copy_from_slice(&(index.name_lower_slab.len() as u64).to_le_bytes());
+    prefix[24..32].copy_from_slice(&(index.orig_refs.len() as u64).to_le_bytes());
+    prefix[32..40].copy_from_slice(&(index.name_orig_slab.len() as u64).to_le_bytes());
+    prefix[40..48].copy_from_slice(&(index.ext_table.names.len() as u64).to_le_bytes());
+    prefix[48..56].copy_from_slice(&(index.volumes.len() as u64).to_le_bytes());
+    prefix[56..64].copy_from_slice(&(total_mft_mappings as u64).to_le_bytes());
+
+    let digest = compute_snapshot_digest(&prefix, &payload);
     let mut header = [0u8; HEADER_SIZE];
-    header[0..4].copy_from_slice(MAGIC);
-    header[4..8].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
-    header[8..16].copy_from_slice(&(index.len() as u64).to_le_bytes());
-    header[16..24].copy_from_slice(&(index.name_lower_slab.len() as u64).to_le_bytes());
-    header[24..32].copy_from_slice(&(index.orig_refs.len() as u64).to_le_bytes());
-    header[32..40].copy_from_slice(&(index.name_orig_slab.len() as u64).to_le_bytes());
-    header[40..48].copy_from_slice(&(index.ext_table.names.len() as u64).to_le_bytes());
-    header[48..56].copy_from_slice(&(index.volumes.len() as u64).to_le_bytes());
-    header[56..64].copy_from_slice(&checksum.to_le_bytes());
+    header[0..HEADER_PREFIX_SIZE].copy_from_slice(&prefix);
+    header[HEADER_PREFIX_SIZE..HEADER_SIZE].copy_from_slice(&digest);
+
+    Ok((header, payload))
+}
+
+/// Removes any leftover `.kanso_snap_*.tmp` files in `dir` from an interrupted process crash.
+pub fn cleanup_stale_temp_snapshots(dir: &Path) -> io::Result<usize> {
+    if !dir.exists() {
+        return Ok(0);
+    }
+    let mut removed = 0usize;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if s.starts_with(TEMP_PREFIX) && s.ends_with(TEMP_SUFFIX) {
+            if entry.file_type()?.is_file() {
+                fs::remove_file(entry.path())?;
+                removed += 1;
+            }
+        }
+    }
+    Ok(removed)
+}
+
+/// Atomically persists `index` to `path` with full durability (`sync_all()`) and crash-safe
+/// replacement via `tempfile::NamedTempFile::persist`, returning structured [`PersistenceError`].
+///
+/// Never deletes the existing snapshot before replacement succeeds: if replacement fails for any
+/// reason, the previous snapshot at `path` remains intact and readable, and the temporary file is
+/// cleaned up automatically.
+pub fn save_snapshot_checked(index: &FileIndex, path: &Path) -> Result<u64, PersistenceError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let (header, payload) = encode_snapshot_bytes(index)?;
+    let total_bytes = (HEADER_SIZE + payload.len()) as u64;
+
+    let tmp = Builder::new()
+        .prefix(TEMP_PREFIX)
+        .suffix(TEMP_SUFFIX)
+        .tempfile_in(parent)?;
 
     {
-        let file = File::create(&tmp_path)?;
-        let mut writer = BufWriter::with_capacity(1024 * 1024, file);
+        let mut writer = BufWriter::with_capacity(1024 * 1024, tmp.as_file());
         writer.write_all(&header)?;
         writer.write_all(&payload)?;
         writer.flush()?;
     }
+    // Guarantee file contents reach durable storage before atomic replacement.
+    tmp.as_file().sync_all()?;
 
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-    fs::rename(&tmp_path, path)?;
-    Ok((HEADER_SIZE + payload.len()) as u64)
+    // Atomically replace `path` without ever unlinking the previous known-good snapshot first.
+    // On failure, `PersistError` drops the `NamedTempFile`, removing the stale temp file cleanly.
+    tmp.persist(path).map_err(|pe| PersistenceError::AtomicReplaceFailed {
+        message: pe.error.to_string(),
+    })?;
+
+    Ok(total_bytes)
 }
 
-/// Memory-maps `path` via `memmap2`, verifies integrity checksum, and hydrates a [`FileIndex`].
-pub fn load_snapshot_mmap(path: &Path) -> io::Result<FileIndex> {
+/// Atomically writes `index` to `path` via `tempfile` + `sync_all()` + `persist()`.
+pub fn save_snapshot(index: &FileIndex, path: &Path) -> io::Result<u64> {
+    save_snapshot_checked(index, path).map_err(PersistenceError::into_io_error)
+}
+
+/// Memory-maps `path` via `memmap2`, verifies full 256-bit `blake3` digest and all structural
+/// invariants, restores `mft_to_slot` lookup maps, and returns a validated [`FileIndex`].
+pub fn load_snapshot_checked(path: &Path) -> Result<FileIndex, PersistenceError> {
     let file = File::open(path)?;
-    // SAFETY: Snapshot is verified via header magic, version, bounds, and checksum.
+    // SAFETY: Snapshot is verified via header magic, version, full 256-bit blake3 digest,
+    // allocation bounds, and complete cross-field structural validation before returning.
     let mmap = unsafe { Mmap::map(&file)? };
-    let hdr = parse_header(&mmap)?;
-    let payload = &mmap[HEADER_SIZE..];
-    if fast_checksum_64(payload) != hdr.checksum {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "snapshot checksum mismatch",
-        ));
-    }
+    hydrate_snapshot_bytes(&mmap)
+}
+
+/// Hydrates and strictly validates a raw `KIDX` v2 byte slice (factored for fuzz/property tests).
+pub fn hydrate_snapshot_bytes(data: &[u8]) -> Result<FileIndex, PersistenceError> {
+    let hdr = parse_and_verify_header(data)?;
+    let payload = &data[HEADER_SIZE..];
 
     let n = hdr.entry_count as usize;
-    let mut off = 0usize;
-
     let slab_len = hdr.lower_slab_len as usize;
-    if off + slab_len > payload.len() {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "bad slab len"));
-    }
-    let name_lower_slab = payload[off..off + slab_len].to_vec();
-    off += slab_len;
+    let orig_refs_count = hdr.orig_refs_count as usize;
+    let orig_slab_len = hdr.orig_slab_len as usize;
+    let ext_count = hdr.ext_count as usize;
+    let volume_count = hdr.volume_count as usize;
+    let total_mft_mappings = hdr.total_mft_mappings as usize;
 
-    // `Default` helper wrappers for zero-init POD vectors.
+    let mut off = 0usize;
+    let name_lower_slab = read_exact_slice(payload, &mut off, slab_len)?.to_vec();
+
     #[derive(Clone, Copy, Default)]
     #[repr(C)]
     struct RawSpan(u32, u16, u16);
@@ -221,7 +388,7 @@ pub fn load_snapshot_mmap(path: &Path) -> io::Result<FileIndex> {
     let mtimes: Vec<u32> = read_pod_vec(payload, &mut off, n)?;
     let flags: Vec<u16> = read_pod_vec(payload, &mut off, n)?;
 
-    let raw_orig: Vec<RawOrig> = read_pod_vec(payload, &mut off, hdr.orig_refs_count as usize)?;
+    let raw_orig: Vec<RawOrig> = read_pod_vec(payload, &mut off, orig_refs_count)?;
     let orig_refs: Vec<OrigNameRef> = raw_orig
         .into_iter()
         .map(|r| OrigNameRef {
@@ -231,61 +398,132 @@ pub fn load_snapshot_mmap(path: &Path) -> io::Result<FileIndex> {
             _pad: r.3,
         })
         .collect();
+    let name_orig_slab = read_exact_slice(payload, &mut off, orig_slab_len)?.to_vec();
 
-    let orig_slab_len = hdr.orig_slab_len as usize;
-    if off + orig_slab_len > payload.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "bad orig slab len",
+    if ext_count == 0 {
+        return Err(PersistenceError::InvalidData(
+            "ext_count must be >= 1 (sentinel 0 required)".to_owned(),
         ));
     }
-    let name_orig_slab = payload[off..off + orig_slab_len].to_vec();
-    off += orig_slab_len;
-
     let mut ext_table = ExtensionInterner {
-        names: Vec::with_capacity(hdr.ext_count as usize),
-        map: Default::default(),
+        names: Vec::with_capacity(ext_count),
+        map: FxHashMap::default(),
     };
-    for i in 0..hdr.ext_count as usize {
-        if off + 2 > payload.len() {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "bad ext len"));
-        }
-        let len = u16::from_le_bytes([payload[off], payload[off + 1]]) as usize;
-        off += 2;
-        if off + len > payload.len() {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "bad ext str"));
-        }
-        let s = std::str::from_utf8(&payload[off..off + len])
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid utf8 ext"))?
+    for i in 0..ext_count {
+        let len_bytes = read_exact_slice(payload, &mut off, 2)?;
+        let len = u16::from_le_bytes([len_bytes[0], len_bytes[1]]) as usize;
+        let str_bytes = read_exact_slice(payload, &mut off, len)?;
+        let s = std::str::from_utf8(str_bytes)
+            .map_err(|_| PersistenceError::InvalidData("invalid UTF-8 extension".to_owned()))?
             .to_owned();
-        off += len;
+        if i == 0 && !s.is_empty() {
+            return Err(PersistenceError::InvalidData(
+                "extension sentinel 0 must be empty string".to_owned(),
+            ));
+        }
         if i > 0 && !s.is_empty() {
             ext_table.map.insert(s.clone(), i as u16);
         }
         ext_table.names.push(s);
     }
 
-    let mut volumes = Vec::with_capacity(hdr.volume_count as usize);
-    for _ in 0..hdr.volume_count as usize {
-        if off + 24 > payload.len() {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "bad vol"));
+    let mut volumes = Vec::with_capacity(volume_count);
+    let mut expected_map_lens = Vec::with_capacity(volume_count);
+    let mut sum_map_lens = 0usize;
+
+    for _ in 0..volume_count {
+        let rec = read_exact_slice(payload, &mut off, 40)?;
+        let ch_u32 = u32::from_le_bytes(rec[0..4].try_into().unwrap());
+        let drive_letter = char::from_u32(ch_u32)
+            .filter(|c| c.is_ascii_alphabetic())
+            .ok_or_else(|| PersistenceError::InvalidData("invalid volume drive letter".to_owned()))?;
+        let root_slot = u32::from_le_bytes(rec[4..8].try_into().unwrap());
+        let journal_id = u64::from_le_bytes(rec[8..16].try_into().unwrap());
+        let first_usn = i64::from_le_bytes(rec[16..24].try_into().unwrap());
+        let last_usn = i64::from_le_bytes(rec[24..32].try_into().unwrap());
+        let sync_state = VolumeSyncState::from_u8(rec[32]).ok_or_else(|| {
+            PersistenceError::InvalidData(format!("invalid VolumeSyncState byte {}", rec[32]))
+        })?;
+        if rec[33..36] != [0, 0, 0] {
+            return Err(PersistenceError::InvalidData(
+                "non-zero reserved bytes in volume record".to_owned(),
+            ));
         }
-        let ch = u32::from_le_bytes(payload[off..off + 4].try_into().unwrap());
-        let root_slot = u32::from_le_bytes(payload[off + 4..off + 8].try_into().unwrap());
-        let journal_id = u64::from_le_bytes(payload[off + 8..off + 16].try_into().unwrap());
-        let last_usn = i64::from_le_bytes(payload[off + 16..off + 24].try_into().unwrap());
-        off += 24;
+        let map_len = u32::from_le_bytes(rec[36..40].try_into().unwrap()) as usize;
+        sum_map_lens = sum_map_lens
+            .checked_add(map_len)
+            .ok_or_else(|| PersistenceError::InvalidData("mft map length overflow".to_owned()))?;
+
         volumes.push(IndexedVolumeMeta {
-            drive_letter: char::from_u32(ch).unwrap_or('C'),
+            drive_letter: drive_letter.to_ascii_uppercase(),
             root_slot,
             journal_id,
+            first_usn,
             last_usn,
+            sync_state,
         });
+        expected_map_lens.push(map_len);
     }
 
-    let tombstone_count = flags.iter().filter(|&&f| (f & crate::store::FLAG_TOMBSTONE) != 0).count();
+    if sum_map_lens != total_mft_mappings {
+        return Err(PersistenceError::InvalidData(format!(
+            "mft mapping count mismatch: header {total_mft_mappings}, volumes sum {sum_map_lens}"
+        )));
+    }
 
-    Ok(FileIndex {
+    let mut mft_to_slot = Vec::with_capacity(volume_count);
+    for (vi, map_len) in expected_map_lens.into_iter().enumerate() {
+        let mut map = FxHashMap::default();
+        map.reserve(map_len);
+        for _ in 0..map_len {
+            let pair = read_exact_slice(payload, &mut off, 12)?;
+            let fid = u64::from_le_bytes(pair[0..8].try_into().unwrap());
+            let slot = u32::from_le_bytes(pair[8..12].try_into().unwrap());
+            if (slot as usize) >= n {
+                return Err(PersistenceError::InvariantViolation(format!(
+                    "volume {vi} mft_to_slot entry slot {slot} >= entry_count {n}"
+                )));
+            }
+            map.insert(fid, slot);
+        }
+        // If mappings are missing on a volume that expects incremental sync, disable sync explicitly!
+        if map.is_empty() && volumes[vi].sync_state == VolumeSyncState::InSync {
+            volumes[vi].sync_state = VolumeSyncState::NeedsRescan;
+        }
+        mft_to_slot.push(map);
+    }
+
+    // Reject unexpected trailing payload bytes.
+    if off != payload.len() {
+        return Err(PersistenceError::InvalidData(format!(
+            "unexpected {} trailing byte(s) in snapshot",
+            payload.len() - off
+        )));
+    }
+
+    // Validate flags and compute exact counters before constructing FileIndex.
+    let mut tombstone_count = 0usize;
+    let mut stale_metadata_count = 0usize;
+    for (i, &f) in flags.iter().enumerate() {
+        if (f & !ALL_KNOWN_FLAGS) != 0 {
+            return Err(PersistenceError::InvariantViolation(format!(
+                "slot {i} contains unknown flag bits {f:#x}"
+            )));
+        }
+        if (f & FLAG_TOMBSTONE) != 0 {
+            tombstone_count += 1;
+        } else if (f & FLAG_METADATA_STALE) != 0 {
+            stale_metadata_count += 1;
+        }
+    }
+
+    // Validate cycle freedom of the entire parent graph in O(n) before returning.
+    validate_parent_graph_acyclic(&parents)?;
+
+    let pending_renames = (0..volume_count).map(|_| FxHashMap::default()).collect();
+    let pending_orphans = (0..volume_count).map(|_| Vec::new()).collect();
+
+    let index = FileIndex {
         name_lower_slab,
         name_spans,
         sig_masks,
@@ -297,38 +535,326 @@ pub fn load_snapshot_mmap(path: &Path) -> io::Result<FileIndex> {
         name_orig_slab,
         ext_table,
         volumes,
-        mft_to_slot: Vec::new(),
+        mft_to_slot,
+        pending_renames,
+        pending_orphans,
         version: 1,
         tombstone_count,
-    })
+        stale_metadata_count,
+    };
+
+    // Final comprehensive cross-field invariant check before exposing `index` to callers.
+    index
+        .validate_invariants()
+        .map_err(PersistenceError::InvariantViolation)?;
+
+    Ok(index)
+}
+
+fn validate_parent_graph_acyclic(parents: &[u32]) -> Result<(), PersistenceError> {
+    let n = parents.len();
+    // 0 = unvisited, 1 = visiting (on current path), 2 = verified acyclic
+    let mut color = vec![0u8; n];
+    let mut stack = Vec::with_capacity(64);
+    for start in 0..n {
+        if color[start] == 2 {
+            continue;
+        }
+        stack.clear();
+        let mut cur = start;
+        loop {
+            if color[cur] == 2 {
+                break;
+            }
+            if color[cur] == 1 {
+                return Err(PersistenceError::InvariantViolation(format!(
+                    "parent cycle detected involving slot {cur}"
+                )));
+            }
+            color[cur] = 1;
+            stack.push(cur);
+            let p = parents[cur];
+            if p == ROOT_PARENT {
+                break;
+            }
+            if (p as usize) >= n {
+                return Err(PersistenceError::InvariantViolation(format!(
+                    "slot {cur} parent {p} out of bounds (len {n})"
+                )));
+            }
+            cur = p as usize;
+        }
+        for &node in &stack {
+            color[node] = 2;
+        }
+    }
+    Ok(())
+}
+
+/// Memory-maps `path` via `memmap2`, verifies full integrity digest and all structural invariants,
+/// and hydrates a [`FileIndex`].
+pub fn load_snapshot_mmap(path: &Path) -> io::Result<FileIndex> {
+    load_snapshot_checked(path).map_err(PersistenceError::into_io_error)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::{FLAG_IS_DIR, FsMetadataProvider};
+    use kanso_win32::{
+        NTFS_ROOT_RECORD_ID, RawFileRecord, UsnChangeEvent, UsnChangeKind, UsnJournalCheckpoint,
+    };
+
+    fn unique_test_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "kanso_persist_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
 
     #[test]
-    fn round_trips_snapshot_via_memmap2() {
-        let idx = FileIndex::generate_synthetic(5_000);
-        let dir = std::env::temp_dir().join("kanso_indexer_test_snap");
+    fn round_trips_snapshot_via_memmap2_and_preserves_mft_mappings_for_usn_replay() {
+        let dir = unique_test_dir("roundtrip");
         let path = dir.join("test_index.bin");
-        let written = save_snapshot(&idx, &path).expect("save should succeed");
-        assert!(written > 0);
+
+        let cp = UsnJournalCheckpoint {
+            journal_id: 0xDEAD_BEEF,
+            first_usn: 100,
+            next_usn: 200,
+        };
+        let recs = vec![
+            RawFileRecord {
+                file_id: 10,
+                parent_id: NTFS_ROOT_RECORD_ID,
+                name: "Src".to_owned(),
+                size: 0,
+                mtime_unix_secs: 1_700_000_000,
+                flags: FLAG_IS_DIR,
+            },
+            RawFileRecord {
+                file_id: 11,
+                parent_id: 10,
+                name: "Main.rs".to_owned(),
+                size: 1234,
+                mtime_unix_secs: 1_700_000_010,
+                flags: 0,
+            },
+            RawFileRecord {
+                file_id: 12,
+                parent_id: 10,
+                name: "Remove.rs".to_owned(),
+                size: 55,
+                mtime_unix_secs: 1_700_000_020,
+                flags: 0,
+            },
+        ];
+
+        let mut clean = FileIndex::from_mft_records('C', recs, Some(cp));
+        let written = save_snapshot(&clean, &path).expect("save should succeed");
+        assert!(written > HEADER_SIZE as u64);
 
         let view = MmapSnapshotView::open(&path).expect("mmap view should open");
-        assert_eq!(view.entry_count, 5_000);
+        assert_eq!(view.entry_count, clean.len());
+        assert_eq!(view.volume_count, 1);
+        assert_eq!(view.mft_mapping_count, 4); // root + 3 entries
         drop(view);
 
-        let loaded = load_snapshot_mmap(&path).expect("hydrate should succeed");
-        assert_eq!(loaded.len(), idx.len());
-        assert_eq!(loaded.display_name(4999), idx.display_name(4999));
+        let mut warm = load_snapshot_mmap(&path).expect("hydrate should succeed");
+        assert!(warm.has_mft_mappings(0));
 
-        let mut p1 = String::new();
-        let mut p2 = String::new();
-        idx.resolve_path(4999, &mut p1);
-        loaded.resolve_path(4999, &mut p2);
-        assert_eq!(p1, p2);
+        // Replay Create, Rename, Modify, Delete on BOTH clean and warm-loaded index -> identical result!
+        let events = vec![
+            UsnChangeEvent {
+                usn: 205,
+                file_id: 13,
+                parent_id: 10,
+                name: "Added.rs".to_owned(),
+                is_dir: false,
+                flags: 0,
+                reason: 0,
+                kind: UsnChangeKind::Create,
+            },
+            UsnChangeEvent {
+                usn: 206,
+                file_id: 11,
+                parent_id: 10,
+                name: "Main.rs".to_owned(),
+                is_dir: false,
+                flags: 0,
+                reason: 0,
+                kind: UsnChangeKind::RenameOld,
+            },
+            UsnChangeEvent {
+                usn: 207,
+                file_id: 11,
+                parent_id: 10,
+                name: "App.rs".to_owned(),
+                is_dir: false,
+                flags: 0,
+                reason: 0,
+                kind: UsnChangeKind::RenameNew,
+            },
+            UsnChangeEvent {
+                usn: 208,
+                file_id: 12,
+                parent_id: 10,
+                name: "Remove.rs".to_owned(),
+                is_dir: false,
+                flags: 0,
+                reason: 0,
+                kind: UsnChangeKind::Delete,
+            },
+        ];
+
+        clean
+            .apply_usn_handoff(0, cp, &events, 210, None)
+            .expect("clean replay");
+        warm.apply_usn_handoff(0, cp, &events, 210, None)
+            .expect("warm replay");
+
+        let mut p_clean = String::new();
+        let mut p_warm = String::new();
+        for fid in [10u64, 11, 13] {
+            let sc = clean.slot_for_file_id(0, fid).unwrap();
+            let sw = warm.slot_for_file_id(0, fid).unwrap();
+            clean.try_resolve_path(sc, &mut p_clean).unwrap();
+            warm.try_resolve_path(sw, &mut p_warm).unwrap();
+            assert_eq!(p_clean, p_warm);
+        }
+        assert!(clean.slot_for_file_id(0, 12).is_none());
+        assert!(warm.slot_for_file_id(0, 12).is_none());
+        assert_eq!(clean.volumes()[0].last_usn, warm.volumes()[0].last_usn);
+
+        let _ = FsMetadataProvider;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_save_preserves_existing_snapshot_on_replacement_failure_and_cleans_stale_temps() {
+        let dir = unique_test_dir("atomic");
+        let path = dir.join("index.bin");
+
+        let idx1 = FileIndex::generate_synthetic(100);
+        save_snapshot(&idx1, &path).expect("first save");
+
+        // Overwrite with idx2 succeeds cleanly
+        let idx2 = FileIndex::generate_synthetic(250);
+        save_snapshot(&idx2, &path).expect("overwrite save");
+        let loaded = load_snapshot_mmap(&path).expect("load overwritten");
+        assert_eq!(loaded.len(), 250);
+
+        // Hold an active MmapSnapshotView (open file mapping on Windows prevents overwriting `path`
+        // or make a directory target to inject deterministic replacement failure).
+        let dir_target = dir.join("cannot_replace_dir");
+        fs::create_dir_all(&dir_target).expect("mkdir target");
+        let err = save_snapshot_checked(&idx1, &dir_target)
+            .expect_err("persisting over a directory must fail");
+        assert!(matches!(err, PersistenceError::AtomicReplaceFailed { .. }));
+
+        // No stale temp files left behind by failed persist, and original `path` still intact!
+        let leftover = cleanup_stale_temp_snapshots(&dir).expect("cleanup");
+        assert_eq!(leftover, 0);
+        assert_eq!(load_snapshot_mmap(&path).unwrap().len(), 250);
+
+        // Explicitly verify cleanup_stale_temp_snapshots sweeps crash-abandoned temp files
+        fs::write(dir.join(".kanso_snap_crash123.tmp"), b"partial").unwrap();
+        assert_eq!(cleanup_stale_temp_snapshots(&dir).unwrap(), 1);
+        assert_eq!(cleanup_stale_temp_snapshots(&dir).unwrap(), 0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn resign_snapshot(mut raw: Vec<u8>) -> Vec<u8> {
+        let mut prefix = [0u8; HEADER_PREFIX_SIZE];
+        prefix.copy_from_slice(&raw[0..HEADER_PREFIX_SIZE]);
+        let digest = compute_snapshot_digest(&prefix, &raw[HEADER_SIZE..]);
+        raw[HEADER_PREFIX_SIZE..HEADER_SIZE].copy_from_slice(&digest);
+        raw
+    }
+
+    #[test]
+    fn rejects_hostile_allocation_counts_trailing_bytes_and_corrupt_cross_references() {
+        let idx = FileIndex::generate_synthetic(64);
+        let (hdr, payload) = encode_snapshot_bytes(&idx).unwrap();
+        let mut valid = Vec::with_capacity(HEADER_SIZE + payload.len());
+        valid.extend_from_slice(&hdr);
+        valid.extend_from_slice(&payload);
+        assert!(hydrate_snapshot_bytes(&valid).is_ok());
+
+        // 1. Hostile entry_count exceeding MAX_SNAPSHOT_ENTRIES (re-signed so checksum passes!)
+        let mut hostile = valid.clone();
+        hostile[8..16].copy_from_slice(&(MAX_SNAPSHOT_ENTRIES + 1).to_le_bytes());
+        let hostile = resign_snapshot(hostile);
+        assert!(matches!(
+            hydrate_snapshot_bytes(&hostile),
+            Err(PersistenceError::AllocationLimitExceeded { field: "entry_count", .. })
+        ));
+
+        // 2. Unexpected trailing byte (re-signed so checksum passes!)
+        let mut trailing = valid.clone();
+        trailing.push(0xAA);
+        let trailing = resign_snapshot(trailing);
+        assert!(matches!(
+            hydrate_snapshot_bytes(&trailing),
+            Err(PersistenceError::InvalidData(_))
+        ));
+
+        // 3. Corrupt parent reference pointing out of bounds (re-signed!)
+        let mut bad_idx = idx.clone();
+        bad_idx.parents[5] = 999_999;
+        // Build bytes bypassing validate_invariants by mutating `valid` directly:
+        // parents start after lower_slab + spans (8*n) + sig_masks (8*n)
+        let parents_off = HEADER_SIZE + idx.name_lower_slab.len() + 64 * 8 + 64 * 8;
+        let mut bad_parent = valid.clone();
+        bad_parent[parents_off + 5 * 4..parents_off + 6 * 4]
+            .copy_from_slice(&999_999u32.to_le_bytes());
+        let bad_parent = resign_snapshot(bad_parent);
+        assert!(matches!(
+            hydrate_snapshot_bytes(&bad_parent),
+            Err(PersistenceError::InvariantViolation(_))
+        ));
+
+        // 4. Parent cycle injected in snapshot (slot 1 -> 2, slot 2 -> 1, re-signed!)
+        let mut cyclic = valid.clone();
+        cyclic[parents_off + 4..parents_off + 8].copy_from_slice(&2u32.to_le_bytes());
+        cyclic[parents_off + 8..parents_off + 12].copy_from_slice(&1u32.to_le_bytes());
+        let cyclic = resign_snapshot(cyclic);
+        assert!(matches!(
+            hydrate_snapshot_bytes(&cyclic),
+            Err(PersistenceError::InvariantViolation(_))
+        ));
+
+        // 5. Invalid ext_id in NameSpan (re-signed!)
+        let spans_off = HEADER_SIZE + idx.name_lower_slab.len();
+        let mut bad_ext = valid.clone();
+        bad_ext[spans_off + 6..spans_off + 8].copy_from_slice(&9999u16.to_le_bytes());
+        let bad_ext = resign_snapshot(bad_ext);
+        assert!(matches!(
+            hydrate_snapshot_bytes(&bad_ext),
+            Err(PersistenceError::InvariantViolation(_))
+        ));
+
+        // 6. Unknown flag bit (re-signed!)
+        let flags_off = HEADER_SIZE
+            + idx.name_lower_slab.len()
+            + 64 * 8
+            + 64 * 8
+            + 64 * 4
+            + 64 * 8
+            + 64 * 4;
+        let mut bad_flag = valid.clone();
+        bad_flag[flags_off..flags_off + 2].copy_from_slice(&0x8000u16.to_le_bytes());
+        let bad_flag = resign_snapshot(bad_flag);
+        assert!(matches!(
+            hydrate_snapshot_bytes(&bad_flag),
+            Err(PersistenceError::InvariantViolation(_))
+        ));
     }
 }

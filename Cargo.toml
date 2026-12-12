@@ -29,8 +29,12 @@ kanso-indexer = { path = "crates/kanso-indexer" }
 blake3 = "1.8"
 memchr = "2"
 memmap2 = "0.9"
+ntfs-reader = "0.6"
 rustc-hash = "2"
 taffy = "0.15"
+tempfile = "3"
+thiserror = "2"
+usn-journal-rs = "0.5"
 windows-numerics = "0.3"
 windows = { version = "0.62", features = [
     "Media_Control",

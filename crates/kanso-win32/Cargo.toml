@@ -5,7 +5,12 @@ edition.workspace = true
 license.workspace = true
 description = "Zero-registry Win32 shell, window enumeration, icon extraction, backdrop capture, and desktop actions for Kanso"
 
+[dependencies]
+thiserror.workspace = true
+
 [target.'cfg(target_os = "windows")'.dependencies]
+ntfs-reader.workspace = true
+usn-journal-rs.workspace = true
 windows.workspace = true
 windows-sys.workspace = true
 

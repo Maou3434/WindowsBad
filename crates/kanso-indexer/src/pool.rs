@@ -2,7 +2,12 @@
 //!
 //! Parks worker threads on a `Condvar` (~0% idle CPU) so per-query parallel dispatch
 //! incurs < 25 µs overhead without spawning OS threads on every keystroke.
+//!
+//! Panic & poison safety: worker closures are executed inside `catch_unwind`, mutex/condvar
+//! operations never panic on poisoned locks, panics are surfaced via [`PoolError::WorkerPanicked`],
+//! and [`Drop`] always wakes and joins all workers deterministically.
 
+use crate::error::PoolError;
 use std::cell::UnsafeCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -24,7 +29,7 @@ struct JobDispatch {
     run_fn: unsafe fn(*const (), usize, usize, usize, *const ()),
 }
 
-// SAFETY: `JobDispatch` pointers remain valid strictly until `remaining` reaches 0 inside `execute_chunks`.
+// SAFETY: `JobDispatch` pointers remain valid strictly until `remaining` reaches 0 inside `try_execute_chunks`.
 unsafe impl Send for JobDispatch {}
 // SAFETY: `ctx_ptr` points to a `Sync` closure and each worker writes only to its disjoint output slot.
 unsafe impl Sync for JobDispatch {}
@@ -34,6 +39,7 @@ struct SharedState {
     generation: u64,
     job: Option<JobDispatch>,
     remaining: Arc<AtomicUsize>,
+    job_panics: Arc<AtomicUsize>,
 }
 
 struct PoolSync {
@@ -68,6 +74,7 @@ impl SearchPool {
                 generation: 0,
                 job: None,
                 remaining: Arc::new(AtomicUsize::new(0)),
+                job_panics: Arc::new(AtomicUsize::new(0)),
             }),
             wake_cvar: Condvar::new(),
             done_lock: Mutex::new(()),
@@ -80,8 +87,8 @@ impl SearchPool {
             handles.push(thread::spawn(move || {
                 let mut seen_gen = 0u64;
                 loop {
-                    let (job_info, remaining) = {
-                        let mut guard = sync.state.lock().unwrap();
+                    let (job_info, remaining, job_panics) = {
+                        let mut guard = sync.state.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
                             if guard.shutdown {
                                 return;
@@ -95,13 +102,18 @@ impl SearchPool {
                                     let out_ptr = job.out_ptr;
                                     let run_fn = job.run_fn;
                                     let rem = Arc::clone(&guard.remaining);
+                                    let panics = Arc::clone(&guard.job_panics);
                                     break (
                                         (worker_idx, chunk_count, total, ctx_ptr, out_ptr, run_fn),
                                         rem,
+                                        panics,
                                     );
                                 }
                             }
-                            guard = sync.wake_cvar.wait(guard).unwrap();
+                            guard = sync
+                                .wake_cvar
+                                .wait(guard)
+                                .unwrap_or_else(|e| e.into_inner());
                         }
                     };
 
@@ -111,16 +123,19 @@ impl SearchPool {
                         let start = idx * chunk;
                         let end = (start + chunk).min(total);
                         if start < end {
-                            let _ = catch_unwind(AssertUnwindSafe(|| {
-                                // SAFETY: `execute_chunks` guarantees `ctx_ptr` and `out_ptr` outlive
+                            let res = catch_unwind(AssertUnwindSafe(|| {
+                                // SAFETY: `try_execute_chunks` guarantees `ctx_ptr` and `out_ptr` outlive
                                 // until `remaining` reaches 0, and `idx` is unique to this worker.
                                 unsafe { run_fn(ctx_ptr, idx, start, end, out_ptr) };
                             }));
+                            if res.is_err() {
+                                job_panics.fetch_add(1, Ordering::AcqRel);
+                            }
                         }
                     }
 
                     if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-                        let _d = sync.done_lock.lock().unwrap();
+                        let _d = sync.done_lock.lock().unwrap_or_else(|e| e.into_inner());
                         sync.done_cvar.notify_all();
                     }
                 }
@@ -141,20 +156,29 @@ impl SearchPool {
         self.worker_count
     }
 
-    /// Splits `0..total` across worker threads (or runs inline below `min_parallel`).
-    pub fn execute_chunks<T, F>(&self, total: usize, min_parallel: usize, f: F) -> Vec<T>
+    /// Splits `0..total` across worker threads (or runs inline below `min_parallel`), surfacing
+    /// any worker panic as [`PoolError::WorkerPanicked`] without poisoning or hanging the pool.
+    pub fn try_execute_chunks<T, F>(
+        &self,
+        total: usize,
+        min_parallel: usize,
+        f: F,
+    ) -> Result<Vec<T>, PoolError>
     where
         T: Send,
         F: Fn(usize, usize) -> T + Sync,
     {
         if total == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         if total < min_parallel || self.worker_count <= 1 {
-            return vec![f(0, total)];
+            return match catch_unwind(AssertUnwindSafe(|| f(0, total))) {
+                Ok(v) => Ok(vec![v]),
+                Err(_) => Err(PoolError::WorkerPanicked { count: 1 }),
+            };
         }
 
-        let _exec_guard = self.exec_lock.lock().unwrap();
+        let _exec_guard = self.exec_lock.lock().unwrap_or_else(|e| e.into_inner());
         let chunk_count = self.worker_count.min((total + 4095) / 4096).max(1);
         let slots: Vec<SyncSlot<T>> = (0..chunk_count)
             .map(|_| SyncSlot(UnsafeCell::new(None)))
@@ -178,11 +202,13 @@ impl SearchPool {
         }
 
         let remaining = Arc::new(AtomicUsize::new(self.worker_count));
+        let job_panics = Arc::new(AtomicUsize::new(0));
         {
-            let mut guard = self.sync.state.lock().unwrap();
+            let mut guard = self.sync.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.generation = guard.generation.wrapping_add(1);
             let generation = guard.generation;
             guard.remaining = Arc::clone(&remaining);
+            guard.job_panics = Arc::clone(&job_panics);
             guard.job = Some(JobDispatch {
                 generation,
                 total,
@@ -195,15 +221,24 @@ impl SearchPool {
         }
 
         {
-            let mut dguard = self.sync.done_lock.lock().unwrap();
+            let mut dguard = self.sync.done_lock.lock().unwrap_or_else(|e| e.into_inner());
             while remaining.load(Ordering::Acquire) > 0 {
-                dguard = self.sync.done_cvar.wait(dguard).unwrap();
+                dguard = self
+                    .sync
+                    .done_cvar
+                    .wait(dguard)
+                    .unwrap_or_else(|e| e.into_inner());
             }
         }
 
         {
-            let mut guard = self.sync.state.lock().unwrap();
+            let mut guard = self.sync.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.job = None;
+        }
+
+        let panic_count = job_panics.load(Ordering::Acquire);
+        if panic_count > 0 {
+            return Err(PoolError::WorkerPanicked { count: panic_count });
         }
 
         let mut results = Vec::with_capacity(chunk_count);
@@ -213,14 +248,24 @@ impl SearchPool {
                 results.push(val);
             }
         }
-        results
+        Ok(results)
+    }
+
+    /// Convenience wrapper over [`Self::try_execute_chunks`] returning an empty Vec on worker panic.
+    pub fn execute_chunks<T, F>(&self, total: usize, min_parallel: usize, f: F) -> Vec<T>
+    where
+        T: Send,
+        F: Fn(usize, usize) -> T + Sync,
+    {
+        self.try_execute_chunks(total, min_parallel, f)
+            .unwrap_or_default()
     }
 }
 
 impl Drop for SearchPool {
     fn drop(&mut self) {
         {
-            let mut guard = self.sync.state.lock().unwrap();
+            let mut guard = self.sync.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.shutdown = true;
             self.sync.wake_cvar.notify_all();
         }
@@ -238,10 +283,37 @@ mod tests {
     fn pool_executes_parallel_chunks_deterministically() {
         let pool = SearchPool::new(4);
         let data: Vec<u64> = (1..=50_000).collect();
-        let partials = pool.execute_chunks(data.len(), 1_000, |start, end| {
-            data[start..end].iter().sum::<u64>()
-        });
+        let partials = pool
+            .try_execute_chunks(data.len(), 1_000, |start, end| {
+                data[start..end].iter().sum::<u64>()
+            })
+            .expect("pool execution should succeed");
         let total: u64 = partials.into_iter().sum();
         assert_eq!(total, 50_000u64 * 50_001 / 2);
+    }
+
+    #[test]
+    fn pool_propagates_worker_panic_and_shuts_down_cleanly_even_with_poisoned_state() {
+        let pool = SearchPool::new(4);
+        let shared = Arc::new(Mutex::new(0usize));
+
+        // Inject a panic in one worker while holding a shared Mutex (poisoning `shared`)
+        let res = pool.try_execute_chunks(40_000, 1_000, |start, _end| {
+            if start == 0 {
+                let mut g = shared.lock().unwrap();
+                *g += 1;
+                panic!("injected worker failure while holding shared state");
+            }
+            1usize
+        });
+        assert_eq!(res, Err(PoolError::WorkerPanicked { count: 1 }));
+        assert!(shared.is_poisoned());
+
+        // Pool remains completely healthy for subsequent jobs and drops without hanging!
+        let ok = pool
+            .try_execute_chunks(20_000, 1_000, |start, end| end - start)
+            .expect("pool must recover after worker panic");
+        assert_eq!(ok.into_iter().sum::<usize>(), 20_000);
+        drop(pool);
     }
 }

@@ -20,8 +20,10 @@ pub mod windows;
 
 pub use backdrop::{CapturedStrip, DesktopStripCapturer, bgra_has_non_black, capture_desktop_strip_rgba};
 pub use fs_crawl::{
-    CrawledEntry, CrawledTree, DirectoryWatchEvent, DirectoryWatcher, WatchEventKind,
-    crawl_directory_parallel,
+    CrawlCompleteness, CrawlDiagnostics, CrawlError, CrawlSkipReason, CrawlSkipSample,
+    CrawledEntry, CrawledTree, DEFAULT_WATCHER_BUFFER_BYTES, DirectoryWatchEvent,
+    DirectoryWatcher, MAX_WATCHER_BUFFER_BYTES, MIN_WATCHER_BUFFER_BYTES, WatchEventKind,
+    WatcherError, crawl_directory_parallel,
 };
 pub use hotkeys::{
     VK_NOTCH_TOGGLE, WinNumberHotkey, map_vk_to_taskbar_slot, set_notch_toggle_handler,
@@ -29,10 +31,13 @@ pub use hotkeys::{
 };
 pub use media::{MediaCommand, MediaSessionPoller, MediaSnapshot, friendly_media_app_name};
 pub use mft::{
+    MftError, MftRecordParseOutcome, MftScanBackend, MftScanDiagnostics, MftScanResult,
     NTFS_ROOT_RECORD_ID, RECORD_FLAG_HIDDEN, RECORD_FLAG_IS_DIR, RECORD_FLAG_REPARSE,
-    RECORD_FLAG_SYSTEM, RawFileRecord, UsnChangeEvent, UsnChangeKind, UsnJournalCheckpoint,
-    UsnPollError, VolumeInfo, enumerate_local_volumes, poll_usn_journal, query_usn_journal,
-    scan_volume_raw_mft, scan_volume_usn_enum,
+    RECORD_FLAG_SYSTEM, RawFileRecord, ScanCompleteness, UsnChangeEvent, UsnChangeKind,
+    UsnJournalCheckpoint, UsnPollError, VolumeInfo, apply_usa_fixup, enumerate_local_volumes,
+    parse_data_runlist, parse_data_runlist_checked, parse_mft_record, parse_mft_record_checked,
+    poll_usn_journal, poll_usn_journal_lossless, query_usn_journal, scan_mft_extent_buffers,
+    scan_volume_raw_mft, scan_volume_raw_mft_with_diagnostics, scan_volume_usn_enum,
 };
 pub use process_metrics::{
     CpuMemMeasurement, ProcessResourceSnapshot, ResourceTimer, is_process_elevated,
