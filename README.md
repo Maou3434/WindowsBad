@@ -27,9 +27,9 @@
 - **`apps/kanso-bench`** (`bin: kanso-bench`) — Comprehensive CPU, RAM, storage, and latency benchmark suite with automated `--check-budgets` verification.
 - **`crates/kanso-ui`** — Native D3D11 + Direct2D + DirectWrite + DirectComposition + `taffy` flexbox overlay engine with a real-time **HLSL Liquid Glass** refraction pass (`liquid_glass.rs`), damped spring animations (`anim.rs`), click-through `WM_NCHITTEST` regions, native Win32 popup menus, and system tray support.
 - **`crates/kanso-core`** — Framework primitives (`RgbaColor`, `ThemeAccent`, `ApplyReport`, `CustomizerModule`).
-- **`crates/kanso-win32`** — Pure in-memory Win32 backend: Per-Monitor V2 DPI, `Shell_TrayWnd` hide/restore, `SPI_SETWORKAREA` work-area reservation, `EnumWindows` + UWP `ApplicationFrameHost` resolution, `64×64` supersampled icon extraction, `DesktopStripCapturer`, global `Win+1..0` hook, raw `$MFT`/USN reader, parallel directory crawler, process metrics, and live CPU/RAM/battery/clock telemetry.
+- **`crates/kanso-win32`** — Pure in-memory Win32 backend: Per-Monitor V2 DPI, `Shell_TrayWnd` hide/restore, `SPI_SETWORKAREA` work-area reservation, `EnumWindows` + UWP `ApplicationFrameHost` resolution, `64×64` supersampled icon extraction, `DesktopStripCapturer`, global `Win+1..0` hook, raw `$MFT` (`ntfs-reader`) + USN (`usn-journal-rs`) reader, parallel directory crawler with completeness diagnostics, process metrics, and live CPU/RAM/battery/clock telemetry.
 - **`crates/kanso-taskbar`** — Pure domain logic: layouts, themes, optical glass presets, `AutoHideController`, `BackdropPacer`, and local icon ordering with automatic legacy migration.
-- **`crates/kanso-indexer`** — Ultra-fast Structure-of-Arrays (SoA) file index with AVX2 signature pre-filtering, incremental keystroke prefix cache, and zero-registry `memmap2` + `blake3` snapshots.
+- **`crates/kanso-indexer`** — Ultra-fast encapsulated Structure-of-Arrays (SoA) file index with AVX2 signature pre-filtering, incremental keystroke prefix cache, watcher overflow reconciliation, and crash-safe zero-registry `tempfile` + `memmap2` + 256-bit `blake3` `KIDX` v2 snapshots.
 - **`legacy/`** — Standalone archived Rune + `wgpu` DX12 prototype (`legacy/lappy-taskbar/`, `legacy/run-studio.bat`, `legacy/restore-taskbar.bat`; excluded from the root workspace).
 
 ---
@@ -54,3 +54,17 @@ powershell -ExecutionPolicy Bypass -File scripts/run-benchmarks.ps1 -Mode standa
 - **[docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md)** — Visual tokens, typography ramp & HLSL Liquid Glass calibration
 - **[docs/TASKBAR_SPEC.md](docs/TASKBAR_SPEC.md)** — Detailed specification of shell lifecycle, backdrop streaming, auto-hide & hotkeys
 - **[docs/ROADMAP.md](docs/ROADMAP.md)** — Completed milestones & upcoming customization phases
+- **[docs/INDEXER_SECURITY.md](docs/INDEXER_SECURITY.md)** — Snapshot integrity, authenticity & untrusted local-file threat model
+- **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)** — Open-source crate credits & architectural acknowledgements
+
+---
+
+## Open-Source Credits
+
+Kanso's Windows indexing and persistence layer incorporates battle-tested MIT/Apache-2.0 Rust crates:
+- **[`ntfs-reader`](https://github.com/kikijiki/ntfs-reader)** (Matteo Bernacchia, MIT/Apache-2.0) — streaming low-RAM raw `$MFT` scanning (`MftScan`) & USN journal reading
+- **[`usn-journal-rs`](https://github.com/wangfu91/usn-journal-rs)** (Fu Wang, MIT) — safe `FSCTL_ENUM_USN_DATA` & read-only USN journal queries
+- **[`tempfile`](https://github.com/Stebalien/tempfile)** (Steven Allen, MIT/Apache-2.0) — crash-safe atomic snapshot replacement on Windows
+- **[`thiserror`](https://github.com/dtolnay/thiserror)** (David Tolnay, MIT/Apache-2.0) — structured error hierarchies
+
+Volume coherence state modeling (`VolumeSyncState`) and lossless MFT→USN handoff semantics were also informed by **[`goz`](https://github.com/mustafaahci/goz)** (Mustafa Ahci, MIT). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full details.
